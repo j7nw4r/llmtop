@@ -280,15 +280,80 @@ fn split_labels(s: &str) -> Vec<String> {
     parts
 }
 
-pub fn fetch_dcgm(url: &str, client: &reqwest::blocking::Client) -> Result<Vec<GpuStats>, String> {
-    let text: String = client
+/// The kind of endpoint a URL belongs to. Each kind carries its own error
+/// label so error strings keep their existing "DCGM <url>: ..." shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Dcgm,
+    Vllm,
+    Triton,
+}
+
+impl Kind {
+    fn label(self) -> &'static str {
+        match self {
+            Kind::Dcgm => "DCGM",
+            Kind::Vllm => "vLLM",
+            Kind::Triton => "Triton",
+        }
+    }
+}
+
+/// "host[:port]" of an endpoint URL: the part between the scheme and the
+/// first path slash. URLs without a scheme keep their authority as-is.
+pub fn host_of(url: &str) -> String {
+    let rest = match url.split_once("://") {
+        Some((_, rest)) => rest,
+        None => url,
+    };
+    rest.split('/').next().unwrap_or("").to_string()
+}
+
+/// Fetch one endpoint's body. Errors carry the endpoint kind and URL.
+fn fetch_text(kind: Kind, url: &str, client: &reqwest::blocking::Client) -> Result<String, String> {
+    let label = kind.label();
+    client
         .get(url)
         .timeout(Duration::from_secs(3))
         .send()
-        .map_err(|e| format!("DCGM {url}: {e}"))?
+        .map_err(|e| format!("{label} {url}: {e}"))?
         .text()
-        .map_err(|e| format!("DCGM {url}: {e}"))?;
-    let rows = parse_prom(&text);
+        .map_err(|e| format!("{label} {url}: {e}"))
+}
+
+/// Fetch every endpoint concurrently, one thread per URL, and return the
+/// bodies in endpoint order (DCGM first, then vLLM, then Triton) so the
+/// merged snapshot keeps a deterministic row and error order.
+fn fetch_all(
+    client: &reqwest::blocking::Client,
+    dcgm_url: &str,
+    vllm_urls: &[String],
+    triton_urls: &[String],
+) -> Vec<(Kind, String, Result<String, String>)> {
+    let mut urls: Vec<(Kind, String)> = Vec::with_capacity(1 + vllm_urls.len() + triton_urls.len());
+    urls.push((Kind::Dcgm, dcgm_url.to_string()));
+    urls.extend(vllm_urls.iter().map(|u| (Kind::Vllm, u.clone())));
+    urls.extend(triton_urls.iter().map(|u| (Kind::Triton, u.clone())));
+    std::thread::scope(|s| {
+        let handles: Vec<_> = urls
+            .into_iter()
+            .map(|(kind, url)| {
+                // Cloning a blocking client is a cheap Arc bump; each thread
+                // gets its own handle.
+                let client = client.clone();
+                s.spawn(move || (kind, url.clone(), fetch_text(kind, &url, &client)))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("fetch thread panicked"))
+            .collect()
+    })
+}
+
+/// Parse a DCGM exporter exposition into one row per GPU.
+pub fn dcgm_stats(text: &str) -> Vec<GpuStats> {
+    let rows = parse_prom(text);
 
     // Group indices by the gpu label.
     let mut gpus: HashMap<usize, GpuStats> = HashMap::new();
@@ -325,22 +390,17 @@ pub fn fetch_dcgm(url: &str, client: &reqwest::blocking::Client) -> Result<Vec<G
     }
     let mut out: Vec<_> = gpus.into_values().collect();
     out.sort_by_key(|g| g.index);
-    Ok(out)
+    out
 }
 
-pub fn fetch_vllm(
+/// Parse a vLLM Prometheus exposition and diff the rolling histogram
+/// windows into per-model percentiles.
+pub fn vllm_stats(
     url: &str,
-    client: &reqwest::blocking::Client,
+    text: &str,
     hist_state: &mut HistWindow,
-) -> Result<(Vec<ModelStats>, TokenTotals), String> {
-    let text: String = client
-        .get(url)
-        .timeout(Duration::from_secs(3))
-        .send()
-        .map_err(|e| format!("vLLM {url}: {e}"))?
-        .text()
-        .map_err(|e| format!("vLLM {url}: {e}"))?;
-    let rows = parse_prom(&text);
+) -> (Vec<ModelStats>, TokenTotals) {
+    let rows = parse_prom(text);
 
     // Model names from the num_requests_running metric.
     let mut models: Vec<ModelStats> = rows
@@ -401,13 +461,13 @@ pub fn fetch_vllm(
     let gen_totals = counter_totals(&rows, "vllm:generation_tokens");
     let prompt_totals = counter_totals(&rows, "vllm:prompt_tokens");
 
-    Ok((
+    (
         models,
         TokenTotals {
             generation: gen_totals,
             prompt: prompt_totals,
         },
-    ))
+    )
 }
 
 /// Cumulative prompt and generation token counters, keyed by `model_name`.
@@ -415,24 +475,6 @@ pub fn fetch_vllm(
 pub struct TokenTotals {
     pub prompt: HashMap<String, f64>,
     pub generation: HashMap<String, f64>,
-}
-
-/// Fetch a Triton Inference Server metrics endpoint and diff its
-/// cumulative counters against the previous sample. Returns one row per
-/// model.
-pub fn fetch_triton(
-    url: &str,
-    client: &reqwest::blocking::Client,
-    state: &mut TritonState,
-) -> Result<Vec<ModelStats>, String> {
-    let text: String = client
-        .get(url)
-        .timeout(Duration::from_secs(3))
-        .send()
-        .map_err(|e| format!("Triton {url}: {e}"))?
-        .text()
-        .map_err(|e| format!("Triton {url}: {e}"))?;
-    Ok(triton_stats(url, &text, state, Instant::now()))
 }
 
 /// Rolling counter state for Triton models: key "endpoint|model" maps to
@@ -795,7 +837,10 @@ fn rolling_percentiles(
     (hist_percentile(&delta, 0.50), hist_percentile(&delta, 0.99))
 }
 
-/// Polls all endpoints and diffs token counters into per-side tok/s.
+/// Polls all endpoints concurrently and diffs token counters into
+/// per-side tok/s. Rows and errors follow endpoint order (DCGM, vLLM, then
+/// Triton), so the merged snapshot is deterministic regardless of which
+/// fetch finishes first.
 pub fn poll_once(
     client: &reqwest::blocking::Client,
     dcgm_url: &str,
@@ -807,14 +852,18 @@ pub fn poll_once(
 ) -> Snapshot {
     let mut snap = Snapshot::default();
 
-    match fetch_dcgm(dcgm_url, client) {
-        Ok(g) => snap.gpus = g,
-        Err(e) => snap.errors.push(e),
-    }
-
-    for url in vllm_urls {
-        match fetch_vllm(url, client, hist_state) {
-            Ok((mut models, totals)) => {
+    for (kind, url, text) in fetch_all(client, dcgm_url, vllm_urls, triton_urls) {
+        let text = match text {
+            Ok(text) => text,
+            Err(e) => {
+                snap.errors.push(e);
+                continue;
+            }
+        };
+        match kind {
+            Kind::Dcgm => snap.gpus = dcgm_stats(&text),
+            Kind::Vllm => {
+                let (mut models, totals) = vllm_stats(&url, &text, hist_state);
                 let now = Instant::now();
                 for m in &mut models {
                     let key = format!("{}|{}", url, m.model);
@@ -830,14 +879,10 @@ pub fn poll_once(
                 }
                 snap.models.append(&mut models);
             }
-            Err(e) => snap.errors.push(e),
-        }
-    }
-
-    for url in triton_urls {
-        match fetch_triton(url, client, triton_state) {
-            Ok(mut models) => snap.models.append(&mut models),
-            Err(e) => snap.errors.push(e),
+            Kind::Triton => {
+                let mut models = triton_stats(&url, &text, triton_state, Instant::now());
+                snap.models.append(&mut models);
+            }
         }
     }
     snap
@@ -1657,5 +1702,125 @@ vllm:num_preemptions{model_name=\"m1\"} 999
     fn preemption_count_none_when_absent_or_other_model() {
         let rows = parse_prom("vllm:num_preemptions_total{model_name=\"m2\"} 5\n");
         assert_eq!(preemption_count(&rows, "m1"), None);
+    }
+}
+
+#[cfg(test)]
+mod issue12_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    #[test]
+    fn host_of_extracts_host_and_port() {
+        assert_eq!(host_of("http://127.0.0.1:8104/metrics"), "127.0.0.1:8104");
+        assert_eq!(host_of("http://gpu-box-1:8107/metrics"), "gpu-box-1:8107");
+        assert_eq!(host_of("https://h.example/v1"), "h.example");
+        assert_eq!(host_of("http://h:9400"), "h:9400");
+        assert_eq!(host_of("h:9400/metrics"), "h:9400");
+        assert_eq!(host_of(""), "");
+    }
+
+    /// A local server that accepts one connection at a time, sleeps for
+    /// `delay`, then answers with a fixed Prometheus body. Returns the URL.
+    fn delay_server(delay: Duration, body: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = body.to_string();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let body = body.clone();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    std::thread::sleep(delay);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                });
+            }
+        });
+        format!("http://{addr}/metrics")
+    }
+
+    const BODY: &str = "vllm:num_requests_running{model_name=\"m1\"} 1\n";
+
+    #[test]
+    fn poll_once_fetches_endpoints_concurrently() {
+        // Each server takes 400 ms to answer. Sequential fetching needs at
+        // least 800 ms for the two vLLM URLs; concurrent fetching finishes
+        // near 400 ms. The threshold separates the two strategies.
+        let delay = Duration::from_millis(400);
+        let u1 = delay_server(delay, BODY);
+        let u2 = delay_server(delay, BODY);
+        let client = reqwest::blocking::Client::new();
+        let start = Instant::now();
+        let snap = poll_once(
+            &client,
+            "http://127.0.0.1:1/metrics",
+            &[u1, u2],
+            &[],
+            &mut RateState::new(),
+            &mut HistWindow::new(),
+            &mut TritonState::new(),
+        );
+        let elapsed = start.elapsed();
+        assert_eq!(snap.models.len(), 2, "rows from both hosts: {snap:?}");
+        assert!(
+            snap.errors.iter().all(|e| e.starts_with("DCGM")),
+            "only the DCGM probe may fail: {:?}",
+            snap.errors
+        );
+        assert!(
+            elapsed < Duration::from_millis(700),
+            "fetches ran sequentially: {} ms",
+            elapsed.as_millis()
+        );
+    }
+
+    #[test]
+    fn poll_once_keeps_errors_per_endpoint() {
+        let u = delay_server(Duration::from_millis(1), BODY);
+        let client = reqwest::blocking::Client::new();
+        let snap = poll_once(
+            &client,
+            "http://127.0.0.1:1/metrics",
+            &[u.clone(), "http://127.0.0.1:1/metrics".to_string()],
+            &[],
+            &mut RateState::new(),
+            &mut HistWindow::new(),
+            &mut TritonState::new(),
+        );
+        assert_eq!(snap.models.len(), 1);
+        let errs: Vec<&String> = snap.errors.iter().collect();
+        assert!(errs.iter().any(|e| e.starts_with("DCGM")), "{errs:?}");
+        assert!(
+            errs.iter()
+                .any(|e| e.starts_with("vLLM http://127.0.0.1:1")),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn dcgm_stats_parses_gpu_rows_and_model_name() {
+        let gpus = dcgm_stats(
+            "\
+DCGM_FI_DEV_GPU_UTIL{gpu=\"0\",modelName=\"NVIDIA RTX 5000\"} 42
+DCGM_FI_DEV_FB_USED{gpu=\"0\"} 4096
+DCGM_FI_DEV_FB_FREE{gpu=\"0\"} 8192
+DCGM_FI_DEV_GPU_TEMP{gpu=\"0\"} 55
+",
+        );
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].index, 0);
+        assert_eq!(gpus[0].util_pct, 42.0);
+        assert_eq!(gpus[0].fb_total_mib, 12288.0);
+        assert_eq!(gpus[0].model_name, "RTX 5000");
     }
 }
