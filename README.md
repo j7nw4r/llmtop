@@ -10,6 +10,7 @@
 - **Model swaps**: `llm-switch` serves one model at a time. llmtop watches `~/.config/llm-switch/last`, labels the Models panel with the served model, and flashes the title when it changes.
 - **GPU mapping**: each GPU row is labeled with the model it serves (e.g. `GPU1 -> qwen4-35b-a3b`), joined from the per-profile placement in `~/.config/llm-switch/<model>-gpu` (`0`, `1`, `both`, or `tp2`) and the running vLLM engine rows.
 - **Clients** (`c` key): vLLM doesn't label requests by client, so per-client activity is inferred from the nginx access log in front of the LLM endpoints (`--nginx PATH`): requests per client in the last 60 s, each client's share of the request volume, an estimated tok/s (the share applied to the measured token counters), and seconds since the last request. Only `/v1/...` routes count as LLM traffic.
+- **Watch mode** (`--watch`): alert mode for systemd user services. Polls without a UI, prints alerts, sends a `notify-send` notification when available, and exits non-zero when KV-cache usage exceeds 90%, a preemption counter (`vllm:num_preemptions_total`) rises above zero, or a vLLM endpoint goes down.
 
 No instrumentation required: everything comes from metrics endpoints that vLLM, Triton, and DCGM already expose.
 
@@ -23,6 +24,7 @@ llmtop --triton http://127.0.0.1:8105/metrics   # embeddings server
 llmtop --nginx /var/log/nginx/access.log    # per-client attribution
 llmtop --interval 200                   # faster refresh (ms)
 llmtop --once                           # debug: print one snapshot as JSON-ish and exit
+llmtop --watch                          # alert mode: notify and exit non-zero on KV > 90%, preemptions, or a vLLM endpoint down
 ```
 
 Defaults match this workstation: DCGM on `:9400`, vLLM on `:8104` and `:8107`,

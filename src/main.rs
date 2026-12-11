@@ -30,6 +30,14 @@ fn served_model() -> Option<String> {
     metrics::last_model_path().and_then(|p| metrics::read_last_model(&p))
 }
 
+/// Best-effort desktop notification via notify-send. Ignored when the
+/// binary is missing or the call fails.
+fn notify(message: &str) {
+    let _ = std::process::Command::new("notify-send")
+        .args(["llmtop alert", message])
+        .status();
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().collect();
     let mut dcgm = DEFAULT_DCGM.to_string();
@@ -38,6 +46,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut nginx: Option<String> = None;
     let mut interval_ms: u64 = 500;
     let mut once = false;
+    let mut watch = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -69,13 +78,44 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
             }
             "--once" => once = true,
+            "--watch" => watch = true,
             "-h" | "--help" => {
-                println!("usage: llmtop [--dcgm URL] [--vllm URL1,URL2] [--triton URL1,URL2] [--nginx PATH] [--interval MS] [--once]");
+                println!("usage: llmtop [--dcgm URL] [--vllm URL1,URL2] [--triton URL1,URL2] [--nginx PATH] [--interval MS] [--once] [--watch]");
                 return Ok(());
             }
             other => return Err(format!("unknown argument: {other}").into()),
         }
         i += 1;
+    }
+
+    if watch {
+        // Alert mode: poll without a UI, print alerts, notify, and exit
+        // non-zero on the first triggered condition. Intended for systemd
+        // user services.
+        let client = reqwest::blocking::Client::new();
+        let mut tok_state = metrics::RateState::new();
+        let mut hist_state = metrics::HistWindow::new();
+        let mut triton_state = metrics::TritonState::new();
+        loop {
+            let snap = metrics::poll_once(
+                &client,
+                &dcgm,
+                &vllm,
+                &triton,
+                &mut tok_state,
+                &mut hist_state,
+                &mut triton_state,
+            );
+            let alerts = metrics::watch_alerts(&snap.models, &snap.errors, metrics::KV_ALERT_PCT);
+            if !alerts.is_empty() {
+                for a in &alerts {
+                    println!("ALERT: {a}");
+                }
+                notify(&alerts.join(" | "));
+                std::process::exit(1);
+            }
+            std::thread::sleep(Duration::from_millis(interval_ms));
+        }
     }
 
     if once {
