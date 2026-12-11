@@ -1,6 +1,6 @@
 # llmtop
 
-A tiny `htop`-style monitor for local LLM inference, in Rust.
+> A personal tool I built for my own workstation — a tiny `htop`-style monitor for local LLM inference, in Rust.
 
 - **GPUs**: utilization, memory-copy utilization, VRAM used/total, temp, power — scraped from the DCGM exporter (`:9400`).
 - **Models**: running/waiting requests, KV-cache usage, generated tokens/sec (diffed from `vllm:generation_tokens_total`), with a sparkline history — scraped from each vLLM's Prometheus endpoint.
