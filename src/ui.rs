@@ -1,6 +1,9 @@
 //! TUI rendering.
 
-use std::collections::{HashMap, VecDeque};
+use std::{
+    collections::{HashMap, VecDeque},
+    time::{Duration, Instant},
+};
 
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
@@ -14,6 +17,9 @@ use crate::metrics::Snapshot;
 
 const SPARK: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
+/// How long the Models panel flashes after the served model changes.
+const SWAP_FLASH: Duration = Duration::from_secs(4);
+
 pub struct UiState {
     /// Rolling tok/s history per model key (endpoint|model).
     pub tps_history: HashMap<String, VecDeque<f64>>,
@@ -22,6 +28,11 @@ pub struct UiState {
     /// Rolling queue time p50 (seconds) history per model key (endpoint|model).
     pub queue_history: HashMap<String, VecDeque<f64>>,
     pub history_len: usize,
+    /// The llm-switch served model seen on the previous draw, for swap
+    /// detection.
+    pub last_seen_model: Option<String>,
+    /// When the current model-swap flash expires, if one is active.
+    pub swap_flash_until: Option<Instant>,
 }
 
 impl Default for UiState {
@@ -31,6 +42,8 @@ impl Default for UiState {
             kv_history: HashMap::new(),
             queue_history: HashMap::new(),
             history_len: 90,
+            last_seen_model: None,
+            swap_flash_until: None,
         }
     }
 }
@@ -141,11 +154,50 @@ fn bar(pct: f64, width: usize, color: Color) -> Span<'static> {
     Span::styled(s, Style::new().fg(color))
 }
 
+/// True when the served model moved from one known value to a different
+/// known one. Unknown samples (None) on either side are not swaps: the
+/// first observation seeds state, and a gap in the state file leaves the
+/// last known model in place so a returning model still flashes.
+fn swap_detected(prev: &Option<String>, cur: &Option<String>) -> bool {
+    match (prev, cur) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
+    }
+}
+
 fn draw_models(f: &mut Frame, area: Rect, snap: &Snapshot, state: &mut UiState) {
-    let block = Block::new()
-        .title(" Models ")
-        .borders(Borders::ALL)
-        .border_style(Style::new().dim());
+    // Detect llm-switch model swaps and (re)start the flash window. A
+    // missing or unreadable state file (None) is not a model change: it
+    // leaves the last known model in place, so a model that returns after
+    // a gap still flashes against it.
+    if swap_detected(&state.last_seen_model, &snap.served_model) {
+        state.swap_flash_until = Some(Instant::now() + SWAP_FLASH);
+    }
+    if let Some(cur) = &snap.served_model {
+        state.last_seen_model = Some(cur.clone());
+    }
+    let flashing = state
+        .swap_flash_until
+        .map(|until| Instant::now() < until)
+        .unwrap_or(false);
+
+    // Annotate the panel with the served model; flash it on a swap.
+    let block = match (&snap.served_model, flashing) {
+        (Some(model), true) => Block::new()
+            .title(format!(" Models ⇄ {model} "))
+            .borders(Borders::ALL)
+            .border_style(Style::new().dim())
+            .title_style(Style::new().fg(Color::Yellow).bold()),
+        (Some(model), false) => Block::new()
+            .title(format!(" Models · {model} "))
+            .borders(Borders::ALL)
+            .border_style(Style::new().dim())
+            .title_style(Style::new().dim()),
+        (None, _) => Block::new()
+            .title(" Models ")
+            .borders(Borders::ALL)
+            .border_style(Style::new().dim()),
+    };
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -571,5 +623,96 @@ mod issue4_ui_tests {
         assert!(text.contains("PROMPT"), "header missing: {text}");
         // Rates absent: the TOK/S-style numeric column must not appear.
         assert!(!text.contains("12.3") && !text.contains("45.6"));
+    }
+}
+
+#[cfg(test)]
+mod issue6_ui_tests {
+    use super::*;
+    use crate::metrics::Snapshot;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn buffer_text(snaps: &[Snapshot]) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(400, 24)).unwrap();
+        let mut state = UiState::default();
+        for snap in snaps {
+            terminal.draw(|f| draw(f, snap, &mut state)).unwrap();
+        }
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    fn snap_with_served(model: Option<&str>) -> Snapshot {
+        Snapshot {
+            served_model: model.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn swap_detected_only_when_a_known_model_changes() {
+        let none: Option<String> = None;
+        let qwen = Some("qwen".to_string());
+        let inkling = Some("inkling".to_string());
+        // First observation (None -> Some) seeds state without flashing.
+        assert!(!swap_detected(&none, &qwen));
+        // An unchanged model is not a swap.
+        assert!(!swap_detected(&qwen, &qwen));
+        // A different model is a swap.
+        assert!(swap_detected(&qwen, &inkling));
+        // The state file becoming unknown (Some -> None) is not a model
+        // change, so it does not flash.
+        assert!(!swap_detected(&qwen, &none));
+        // Still unknown is not a swap.
+        assert!(!swap_detected(&none, &none));
+    }
+
+    #[test]
+    fn draw_annotates_title_with_served_model() {
+        let text = buffer_text(&[snap_with_served(Some("qwen"))]);
+        assert!(text.contains("Models"), "panel missing: {text}");
+        assert!(text.contains("qwen"), "served model missing: {text}");
+        // The first observation must not flash.
+        assert!(!text.contains('⇄'), "unexpected flash: {text}");
+    }
+
+    #[test]
+    fn draw_omits_flash_without_served_model() {
+        let text = buffer_text(&[snap_with_served(None)]);
+        assert!(text.contains("Models"), "panel missing: {text}");
+        assert!(!text.contains('⇄'), "unexpected flash: {text}");
+    }
+
+    #[test]
+    fn draw_flashes_when_the_served_model_changes() {
+        let text = buffer_text(&[
+            snap_with_served(Some("qwen")),
+            snap_with_served(Some("inkling")),
+        ]);
+        assert!(text.contains('⇄'), "swap flash missing: {text}");
+        assert!(text.contains("inkling"), "new model missing: {text}");
+    }
+
+    #[test]
+    fn unknown_sample_keeps_last_known_model() {
+        let mut state = UiState::default();
+        let mut terminal = Terminal::new(TestBackend::new(400, 24)).unwrap();
+        // Seed the known model.
+        terminal
+            .draw(|f| draw(f, &snap_with_served(Some("qwen")), &mut state))
+            .unwrap();
+        assert_eq!(state.last_seen_model.as_deref(), Some("qwen"));
+        // An unknown sample (missing or unreadable state file) must not
+        // forget the last known model, or a model that returns after a gap
+        // would be treated as a first observation and never flash.
+        terminal
+            .draw(|f| draw(f, &snap_with_served(None), &mut state))
+            .unwrap();
+        assert_eq!(state.last_seen_model.as_deref(), Some("qwen"));
     }
 }
