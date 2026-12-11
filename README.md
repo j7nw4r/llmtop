@@ -5,7 +5,7 @@
 ![llmtop in action](docs/screenshot.gif)
 
 - **GPUs**: utilization, memory-copy utilization, VRAM used/total, temp, power — scraped from the DCGM exporter (`:9400`).
-- **Models**: running/waiting requests, KV-cache usage, generated tokens/sec (diffed from `vllm:generation_tokens_total`), prefix-cache hit rate (from `vllm:prefix_cache_*`, falling back to `vllm:prompt_tokens_cached` / `vllm:prompt_tokens`), with a sparkline history — scraped from each vLLM's Prometheus endpoint.
+- **Models**: running/waiting requests, KV-cache usage, generated tokens/sec (diffed from `vllm:generation_tokens_total`), rolling-window p50/p99 for request queue time and end-to-end latency (from the `vllm:request_queue_time_seconds` and `vllm:e2e_request_latency_seconds` histograms), prefix-cache hit rate (from `vllm:prefix_cache_*`, falling back to `vllm:prompt_tokens_cached` / `vllm:prompt_tokens`), with a sparkline history — scraped from each vLLM's Prometheus endpoint.
 
 No instrumentation required: everything comes from metrics endpoints that vLLM and DCGM already expose.
 
@@ -36,5 +36,4 @@ Keys: `q` / `Esc` quit.
 ## Ideas for later
 
 - Per-client attribution from nginx access logs (vLLM doesn't label requests by client).
-- TTFT / queue-wait percentiles from vLLM histograms.
 - Notice model swaps via `~/.config/llm-switch/last` and relabel rows.

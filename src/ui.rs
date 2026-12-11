@@ -135,8 +135,8 @@ fn draw_models(f: &mut Frame, area: Rect, snap: &Snapshot, state: &mut UiState) 
     let mut lines = Vec::new();
     lines.push(Line::from(vec![Span::styled(
         format!(
-            "{:<28} {:<8} {:>5} {:>5} {:>7} {:>9} {:>6}  {}",
-            "MODEL", "ENDPOINT", "RUN", "WAIT", "KV%", "TOK/S", "CACHE", "HISTORY"
+            "{:<28} {:<8} {:>5} {:>5} {:>7} {:>9} {:>11} {:>11} {:>6}  {}",
+            "MODEL", "ENDPOINT", "RUN", "WAIT", "KV%", "TOK/S", "QUEUE", "E2E", "CACHE", "HISTORY"
         ),
         Style::new().bold().dim(),
     )]));
@@ -194,6 +194,14 @@ fn draw_models(f: &mut Frame, area: Rect, snap: &Snapshot, state: &mut UiState) 
                         .unwrap_or("-".into())
                 ),
                 Style::new().fg(Color::Magenta),
+            ),
+            Span::styled(
+                format!("{:>11}  ", pair(m.queue_p50, m.queue_p99)),
+                Style::new().fg(Color::Blue),
+            ),
+            Span::styled(
+                format!("{:>11}  ", pair(m.lat_p50, m.lat_p99)),
+                Style::new().fg(Color::Blue),
             ),
             Span::styled(
                 format!(
@@ -274,4 +282,73 @@ fn url_hostport(err: &str) -> Option<String> {
     let rest = &err[start..];
     let end = rest.find(|c: char| c == '/' || c.is_whitespace())?;
     Some(rest[..end].to_string())
+}
+
+/// "p50/p99" in seconds, or "-" when either value is missing.
+fn pair(p50: Option<f64>, p99: Option<f64>) -> String {
+    match (p50, p99) {
+        (Some(a), Some(b)) => format!("{a:.1}/{b:.1}"),
+        _ => "-".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metrics::ModelStats;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn buffer_text(snap: &Snapshot) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(220, 24)).unwrap();
+        let mut state = UiState::default();
+        terminal.draw(|f| draw(f, snap, &mut state)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn draw_renders_queue_and_e2e_percentile_columns() {
+        let snap = Snapshot {
+            models: vec![ModelStats {
+                model: "m1".to_string(),
+                endpoint: "http://127.0.0.1:8104/metrics".to_string(),
+                queue_p50: Some(0.5),
+                queue_p99: Some(2.5),
+                lat_p50: Some(1.2),
+                lat_p99: Some(4.8),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let text = buffer_text(&snap);
+        assert!(text.contains("QUEUE"), "header missing: {text}");
+        assert!(text.contains("E2E"), "header missing: {text}");
+        assert!(text.contains("0.5/2.5"));
+        assert!(text.contains("1.2/4.8"));
+    }
+
+    #[test]
+    fn draw_shows_dash_when_percentiles_absent() {
+        let snap = Snapshot {
+            models: vec![ModelStats {
+                model: "m1".to_string(),
+                endpoint: "http://127.0.0.1:8104/metrics".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let text = buffer_text(&snap);
+        // "TOK/S" in the header contains a slash; look for a rendered pair
+        // like "0.5/2.5" instead (slash followed by a number).
+        let has_pair = text
+            .chars()
+            .zip(text.chars().skip(1))
+            .any(|(a, b)| a == '/' && (b.is_ascii_digit() || b == '.'));
+        assert!(!has_pair, "unexpected p50/p99 pair: {text}");
+    }
 }

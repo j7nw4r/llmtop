@@ -1,7 +1,7 @@
 //! Metric sources: DCGM exporter (GPUs) and vLLM Prometheus endpoints (models).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -28,6 +28,13 @@ pub struct ModelStats {
     pub tokens_per_sec: Option<f64>,
     /// Prefix-cache hit rate 0.0..=1.0; None when the metrics are absent.
     pub prefix_hit_rate: Option<f64>,
+    /// Rolling-window p50/p99 request queue time in seconds; None until two
+    /// histogram snapshots differ.
+    pub queue_p50: Option<f64>,
+    pub queue_p99: Option<f64>,
+    /// Rolling-window p50/p99 end-to-end request latency in seconds.
+    pub lat_p50: Option<f64>,
+    pub lat_p99: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -145,6 +152,7 @@ pub fn fetch_dcgm(url: &str, client: &reqwest::blocking::Client) -> Result<Vec<G
 pub fn fetch_vllm(
     url: &str,
     client: &reqwest::blocking::Client,
+    hist_state: &mut HistWindow,
 ) -> Result<(Vec<ModelStats>, HashMap<String, f64>), String> {
     let text: String = client
         .get(url)
@@ -178,6 +186,21 @@ pub fn fetch_vllm(
         m.waiting = q("vllm:num_requests_waiting").unwrap_or(0.0);
         m.kv_cache_perc = q("vllm:gpu_cache_usage_perc").unwrap_or(0.0);
         m.prefix_hit_rate = prefix_cache_hit_rate(&m.model, &rows);
+        let key = format!("{}|{}", url, m.model);
+        (m.queue_p50, m.queue_p99) = rolling_percentiles(
+            hist_state,
+            &key,
+            "vllm:request_queue_time_seconds",
+            &m.model,
+            &rows,
+        );
+        (m.lat_p50, m.lat_p99) = rolling_percentiles(
+            hist_state,
+            &key,
+            "vllm:e2e_request_latency_seconds",
+            &m.model,
+            &rows,
+        );
     }
 
     let gen_totals: HashMap<String, f64> = rows
@@ -228,12 +251,121 @@ pub fn prefix_cache_hit_rate(
     }
 }
 
+/// Rolling window state: key "endpoint|model|metric" maps to cumulative
+/// histogram bucket snapshots (oldest first).
+pub type HistWindow = HashMap<String, VecDeque<Hist>>;
+
+/// One histogram snapshot: (le, cumulative count) pairs sorted by ascending
+/// le, `+Inf` last.
+type Hist = Vec<(f64, f64)>;
+
+/// Number of histogram snapshots kept per model and metric.
+const PCT_WINDOW: usize = 60;
+
+/// Cumulative bucket counts for one model's histogram, `+Inf` last. Rows
+/// match when the `model_name` label equals the model or when the label is
+/// absent. Empty when the histogram is missing.
+fn bucket_hist(metric: &str, model: &str, rows: &[(String, HashMap<String, String>, f64)]) -> Hist {
+    let bucket_name = format!("{metric}_bucket");
+    let mut out: Hist = Vec::new();
+    for (n, l, v) in rows {
+        if n != &bucket_name {
+            continue;
+        }
+        if let Some(m) = l.get("model_name") {
+            if m != model {
+                continue;
+            }
+        }
+        let le = l
+            .get("le")
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(f64::INFINITY);
+        out.push((le, *v));
+    }
+    out.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    // Merge duplicate le entries (should not occur, but be safe).
+    let mut merged: Hist = Vec::with_capacity(out.len());
+    for (le, v) in out {
+        match merged.last_mut() {
+            Some(last) if last.0 == le => last.1 += v,
+            _ => merged.push((le, v)),
+        }
+    }
+    merged
+}
+
+/// Approximate percentile from a cumulative bucket histogram, linear
+/// interpolation between bucket boundaries. Falls back to the last finite
+/// boundary when the rank lands in the `+Inf` bucket. None when the total is
+/// zero.
+fn hist_percentile(hist: &[(f64, f64)], p: f64) -> Option<f64> {
+    let total = hist.last()?.1;
+    if total.is_nan() || total <= 0.0 {
+        return None;
+    }
+    let target = p * total;
+    let mut prev_le = 0.0;
+    let mut prev_cum = 0.0;
+    for &(le, cum) in hist {
+        if cum >= target {
+            if le.is_infinite() {
+                return Some(prev_le);
+            }
+            if cum > prev_cum {
+                return Some(prev_le + (target - prev_cum) / (cum - prev_cum) * (le - prev_le));
+            }
+            return Some(le);
+        }
+        prev_le = le;
+        prev_cum = cum;
+    }
+    None
+}
+
+/// Rolling-window p50/p99 for one histogram. Pushes the current cumulative
+/// snapshot, differences the newest snapshot against the oldest kept one
+/// (requests completed during the window), and takes percentiles of that
+/// delta. Returns (None, None) until two snapshots differ or when the
+/// histogram is absent.
+fn rolling_percentiles(
+    state: &mut HistWindow,
+    key: &str,
+    metric: &str,
+    model: &str,
+    rows: &[(String, HashMap<String, String>, f64)],
+) -> (Option<f64>, Option<f64>) {
+    let hist = bucket_hist(metric, model, rows);
+    if hist.is_empty() {
+        return (None, None);
+    }
+    let snapshots = state.entry(key.to_string()).or_default();
+    snapshots.push_back(hist);
+    while snapshots.len() > PCT_WINDOW {
+        snapshots.pop_front();
+    }
+    let (Some(old), Some(new)) = (snapshots.front(), snapshots.back()) else {
+        return (None, None);
+    };
+    let mut delta: Hist = Vec::with_capacity(new.len());
+    for &(le, cum) in new {
+        let base = old
+            .iter()
+            .find(|&&(l, _)| l == le)
+            .map(|&(_, c)| c)
+            .unwrap_or(0.0);
+        delta.push((le, (cum - base).max(0.0)));
+    }
+    (hist_percentile(&delta, 0.50), hist_percentile(&delta, 0.99))
+}
+
 /// Polls all endpoints and diffs generation-token counters into tok/s.
 pub fn poll_once(
     client: &reqwest::blocking::Client,
     dcgm_url: &str,
     vllm_urls: &[String],
     tok_state: &mut HashMap<String, (f64, Instant)>,
+    hist_state: &mut HistWindow,
 ) -> Snapshot {
     let mut snap = Snapshot::default();
 
@@ -243,7 +375,7 @@ pub fn poll_once(
     }
 
     for url in vllm_urls {
-        match fetch_vllm(url, client) {
+        match fetch_vllm(url, client, hist_state) {
             Ok((mut models, gen_totals)) => {
                 let now = Instant::now();
                 for m in &mut models {
@@ -340,5 +472,172 @@ vllm:prefix_cache_hits 20
         );
         let rate = prefix_cache_hit_rate("m1", &rows).unwrap();
         assert!((rate - 0.25).abs() < 1e-9);
+    }
+
+    /// Rows for one model's e2e latency histogram with the given (le, count)
+    /// cumulative bucket counts.
+    fn lat_rows(counts: &[(f64, f64)]) -> Vec<(String, HashMap<String, String>, f64)> {
+        counts
+            .iter()
+            .map(|(le, v)| {
+                let mut labels = HashMap::new();
+                labels.insert("model_name".to_string(), "m1".to_string());
+                labels.insert(
+                    "le".to_string(),
+                    if le.is_infinite() {
+                        "+Inf".to_string()
+                    } else {
+                        le.to_string()
+                    },
+                );
+                (
+                    "vllm:e2e_request_latency_seconds_bucket".to_string(),
+                    labels,
+                    *v,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn bucket_hist_extracts_cumulative_counts_for_model() {
+        let mut rows = lat_rows(&[(0.5, 1.0), (2.0, 4.0), (f64::INFINITY, 5.0)]);
+        // Noise that must be ignored: other model, other metric.
+        rows.push((
+            "vllm:e2e_request_latency_seconds_bucket".to_string(),
+            [("model_name", "m2"), ("le", "0.5")]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            99.0,
+        ));
+        rows.push((
+            "vllm:num_requests_running".to_string(),
+            [("model_name", "m1")]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            2.0,
+        ));
+        let h = bucket_hist("vllm:e2e_request_latency_seconds", "m1", &rows);
+        assert_eq!(h.len(), 3);
+        assert!((val(&h, 0.5) - 1.0).abs() < 1e-9);
+        assert!((val(&h, 2.0) - 4.0).abs() < 1e-9);
+        assert!((val(&h, f64::INFINITY) - 5.0).abs() < 1e-9);
+    }
+
+    fn val(h: &Hist, le: f64) -> f64 {
+        h.iter()
+            .find(|&&(l, _)| l == le)
+            .map(|&(_, v)| v)
+            .unwrap_or(f64::NAN)
+    }
+
+    #[test]
+    fn hist_percentile_interpolates_within_bucket() {
+        let h: Hist = vec![(1.0, 50.0), (2.0, 90.0), (f64::INFINITY, 100.0)];
+        // p50 target = 50: exactly on the first boundary.
+        assert!((hist_percentile(&h, 0.50).unwrap() - 1.0).abs() < 1e-9);
+        // p70 target = 70: halfway inside bucket (1.0, 2.0].
+        assert!((hist_percentile(&h, 0.70).unwrap() - 1.5).abs() < 1e-9);
+        // p99 target = 99 falls in the +Inf bucket: last finite boundary.
+        assert!((hist_percentile(&h, 0.99).unwrap() - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn hist_percentile_none_when_empty() {
+        assert!(hist_percentile(&[], 0.5).is_none());
+        assert!(hist_percentile(&[(f64::INFINITY, 0.0)], 0.5).is_none());
+    }
+
+    #[test]
+    fn rolling_percentiles_need_two_different_snapshots() {
+        let mut state = HistWindow::new();
+        let first = lat_rows(&[(0.5, 1.0), (f64::INFINITY, 2.0)]);
+        // First poll: nothing to difference against.
+        let a = rolling_percentiles(
+            &mut state,
+            "k",
+            "vllm:e2e_request_latency_seconds",
+            "m1",
+            &first,
+        );
+        assert!(a.0.is_none() && a.1.is_none());
+        // Second poll with the same cumulative counts: no new requests.
+        let b = rolling_percentiles(
+            &mut state,
+            "k",
+            "vllm:e2e_request_latency_seconds",
+            "m1",
+            &first,
+        );
+        assert!(b.0.is_none() && b.1.is_none());
+        // Third poll: delta is 2 requests, both under le=0.5.
+        let rows = lat_rows(&[(0.5, 3.0), (f64::INFINITY, 4.0)]);
+        let c = rolling_percentiles(
+            &mut state,
+            "k",
+            "vllm:e2e_request_latency_seconds",
+            "m1",
+            &rows,
+        );
+        // p50 target = 1.0 of 2: (1/2) * 0.5 = 0.25. p99 target = 1.98.
+        assert!((c.0.unwrap() - 0.25).abs() < 1e-9);
+        assert!((c.1.unwrap() - 0.495).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rolling_percentiles_clamp_counter_resets() {
+        let mut state = HistWindow::new();
+        let hi = lat_rows(&[(0.5, 10.0), (f64::INFINITY, 10.0)]);
+        rolling_percentiles(
+            &mut state,
+            "k",
+            "vllm:e2e_request_latency_seconds",
+            "m1",
+            &hi,
+        );
+        // Server restart drops the cumulative counts: no negative deltas.
+        let lo = lat_rows(&[(0.5, 1.0), (f64::INFINITY, 1.0)]);
+        let (p50, p99) = rolling_percentiles(
+            &mut state,
+            "k",
+            "vllm:e2e_request_latency_seconds",
+            "m1",
+            &lo,
+        );
+        assert!(p50.is_none() && p99.is_none());
+    }
+
+    #[test]
+    fn rolling_percentiles_none_when_histogram_absent() {
+        let mut state = HistWindow::new();
+        let rows = prom_rows("vllm:num_requests_running{model_name=\"m1\"} 1\n");
+        let (p50, p99) = rolling_percentiles(
+            &mut state,
+            "k",
+            "vllm:e2e_request_latency_seconds",
+            "m1",
+            &rows,
+        );
+        assert!(p50.is_none() && p99.is_none());
+        assert!(state.is_empty());
+    }
+
+    #[test]
+    fn rolling_window_is_bounded() {
+        let mut state = HistWindow::new();
+        for i in 0..(PCT_WINDOW + 5) {
+            let v = i as f64;
+            let rows = lat_rows(&[(0.5, v), (f64::INFINITY, v)]);
+            rolling_percentiles(
+                &mut state,
+                "k",
+                "vllm:e2e_request_latency_seconds",
+                "m1",
+                &rows,
+            );
+        }
+        assert_eq!(state["k"].len(), PCT_WINDOW);
     }
 }

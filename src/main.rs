@@ -61,9 +61,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         // Debug mode: poll twice (so tok/s diffs exist) and dump the snapshot.
         let client = reqwest::blocking::Client::new();
         let mut tok_state = HashMap::new();
-        let a = metrics::poll_once(&client, &dcgm, &vllm, &mut tok_state);
+        let mut hist_state = metrics::HistWindow::new();
+        let a = metrics::poll_once(&client, &dcgm, &vllm, &mut tok_state, &mut hist_state);
         std::thread::sleep(Duration::from_millis(600));
-        let b = metrics::poll_once(&client, &dcgm, &vllm, &mut tok_state);
+        let b = metrics::poll_once(&client, &dcgm, &vllm, &mut tok_state, &mut hist_state);
         println!("{b:#?}");
         let _ = a;
         return Ok(());
@@ -74,9 +75,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     std::thread::spawn(move || {
         let client = reqwest::blocking::Client::new();
         let mut tok_state: HashMap<String, (f64, Instant)> = HashMap::new();
+        let mut hist_state = metrics::HistWindow::new();
         loop {
             let started = Instant::now();
-            let snap = metrics::poll_once(&client, &dcgm, &vllm, &mut tok_state);
+            let snap = metrics::poll_once(&client, &dcgm, &vllm, &mut tok_state, &mut hist_state);
             if tx.send(snap).is_err() {
                 break;
             }
