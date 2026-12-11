@@ -26,6 +26,8 @@ pub struct ModelStats {
     pub waiting: f64,
     pub kv_cache_perc: f64, // 0.0..=1.0
     pub tokens_per_sec: Option<f64>,
+    /// Prefix-cache hit rate 0.0..=1.0; None when the metrics are absent.
+    pub prefix_hit_rate: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -175,6 +177,7 @@ pub fn fetch_vllm(
         m.running = q("vllm:num_requests_running").unwrap_or(0.0);
         m.waiting = q("vllm:num_requests_waiting").unwrap_or(0.0);
         m.kv_cache_perc = q("vllm:gpu_cache_usage_perc").unwrap_or(0.0);
+        m.prefix_hit_rate = prefix_cache_hit_rate(&m.model, &rows);
     }
 
     let gen_totals: HashMap<String, f64> = rows
@@ -184,6 +187,45 @@ pub fn fetch_vllm(
         .collect();
 
     Ok((models, gen_totals))
+}
+
+/// Prefix-cache hit rate from cumulative counters: hits / queries.
+/// Prefers `vllm:prefix_cache_hits` / `vllm:prefix_cache_queries`, falls back
+/// to `vllm:prompt_tokens_cached` / `vllm:prompt_tokens`. Rows match when the
+/// `model_name` label equals the model or when the label is absent (the
+/// counters are sometimes exported server-wide). Returns None when the
+/// counter pair is missing or queries is zero.
+pub fn prefix_cache_hit_rate(
+    model: &str,
+    rows: &[(String, HashMap<String, String>, f64)],
+) -> Option<f64> {
+    let sum = |name: &str| -> Option<f64> {
+        rows.iter()
+            .filter(|(n, l, _)| {
+                n == name
+                    && match l.get("model_name") {
+                        Some(m) => m == model,
+                        None => true,
+                    }
+            })
+            .map(|(_, _, v)| *v)
+            .reduce(|a, b| a + b)
+    };
+    let (hits, queries) = match (
+        sum("vllm:prefix_cache_hits"),
+        sum("vllm:prefix_cache_queries"),
+    ) {
+        (Some(h), Some(q)) => (h, q),
+        _ => (
+            sum("vllm:prompt_tokens_cached")?,
+            sum("vllm:prompt_tokens")?,
+        ),
+    };
+    if queries > 0.0 {
+        Some(hits / queries)
+    } else {
+        None
+    }
 }
 
 /// Polls all endpoints and diffs generation-token counters into tok/s.
@@ -228,4 +270,75 @@ pub fn poll_once(
         }
     }
     snap
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prom_rows(text: &str) -> Vec<(String, HashMap<String, String>, f64)> {
+        parse_prom(text)
+    }
+
+    #[test]
+    fn prefix_cache_hit_rate_from_prefix_cache_counters() {
+        let rows = prom_rows(
+            "\
+vllm:prefix_cache_queries{model_name=\"m1\"} 120
+vllm:prefix_cache_hits{model_name=\"m1\"} 30
+",
+        );
+        let rate = prefix_cache_hit_rate("m1", &rows);
+        assert!((rate.unwrap() - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn prefix_cache_hit_rate_falls_back_to_prompt_tokens() {
+        let rows = prom_rows(
+            "\
+vllm:prompt_tokens{model_name=\"m1\"} 200
+vllm:prompt_tokens_cached{model_name=\"m1\"} 50
+",
+        );
+        let rate = prefix_cache_hit_rate("m1", &rows);
+        assert!((rate.unwrap() - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn prefix_cache_hit_rate_prefers_prefix_cache_counters() {
+        let rows = prom_rows(
+            "\
+vllm:prompt_tokens{model_name=\"m1\"} 200
+vllm:prompt_tokens_cached{model_name=\"m1\"} 100
+vllm:prefix_cache_queries{model_name=\"m1\"} 10
+vllm:prefix_cache_hits{model_name=\"m1\"} 5
+",
+        );
+        let rate = prefix_cache_hit_rate("m1", &rows).unwrap();
+        assert!((rate - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn prefix_cache_hit_rate_none_when_no_queries() {
+        let rows = prom_rows("vllm:prefix_cache_hits{model_name=\"m1\"} 3\n");
+        assert!(prefix_cache_hit_rate("m1", &rows).is_none());
+    }
+
+    #[test]
+    fn prefix_cache_hit_rate_none_when_metrics_missing() {
+        let rows = prom_rows("vllm:num_requests_running{model_name=\"m1\"} 1\n");
+        assert!(prefix_cache_hit_rate("m1", &rows).is_none());
+    }
+
+    #[test]
+    fn prefix_cache_hit_rate_accepts_server_level_counters_without_model_label() {
+        let rows = prom_rows(
+            "\
+vllm:prefix_cache_queries 80
+vllm:prefix_cache_hits 20
+",
+        );
+        let rate = prefix_cache_hit_rate("m1", &rows).unwrap();
+        assert!((rate - 0.25).abs() < 1e-9);
+    }
 }

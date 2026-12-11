@@ -135,8 +135,8 @@ fn draw_models(f: &mut Frame, area: Rect, snap: &Snapshot, state: &mut UiState) 
     let mut lines = Vec::new();
     lines.push(Line::from(vec![Span::styled(
         format!(
-            "{:<28} {:<8} {:>5} {:>5} {:>7} {:>9}  {}",
-            "MODEL", "ENDPOINT", "RUN", "WAIT", "KV%", "TOK/S", "HISTORY"
+            "{:<28} {:<8} {:>5} {:>5} {:>7} {:>9} {:>6}  {}",
+            "MODEL", "ENDPOINT", "RUN", "WAIT", "KV%", "TOK/S", "CACHE", "HISTORY"
         ),
         Style::new().bold().dim(),
     )]));
@@ -194,6 +194,19 @@ fn draw_models(f: &mut Frame, area: Rect, snap: &Snapshot, state: &mut UiState) 
                         .unwrap_or("-".into())
                 ),
                 Style::new().fg(Color::Magenta),
+            ),
+            Span::styled(
+                format!(
+                    "{:>5} ",
+                    m.prefix_hit_rate
+                        .map(|r| format!("{:.0}%", r * 100.0))
+                        .unwrap_or("-".into())
+                ),
+                Style::new().fg(if m.prefix_hit_rate.unwrap_or(0.0) > 0.0 {
+                    Color::Green
+                } else {
+                    Color::DarkGray
+                }),
             ),
             Span::styled(spark, Style::new().fg(Color::Magenta).dim()),
         ]));
