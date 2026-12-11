@@ -1,7 +1,7 @@
 //! TUI rendering.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     time::{Duration, Instant},
 };
 
@@ -13,21 +13,29 @@ use ratatui::{
     Frame,
 };
 
-use crate::metrics::{host_of, Snapshot};
+use crate::{
+    alerts::History,
+    metrics::{host_of, Snapshot},
+};
 
 const SPARK: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+/// Number of samples the sparkline histories keep.
+const SPARK_HISTORY_LEN: usize = 90;
 
 /// How long the Models panel flashes after the served model changes.
 const SWAP_FLASH: Duration = Duration::from_secs(4);
 
+#[derive(Default)]
 pub struct UiState {
-    /// Rolling tok/s history per model key (endpoint|model).
-    pub tps_history: HashMap<String, VecDeque<f64>>,
+    /// Rolling tok/s history per model key (endpoint|model). The store is
+    /// the shared alert-engine history buffer, so TUI and rules keep one
+    /// history mechanism.
+    pub tps_history: HashMap<String, History>,
     /// Rolling KV-cache usage % history per model key (endpoint|model).
-    pub kv_history: HashMap<String, VecDeque<f64>>,
+    pub kv_history: HashMap<String, History>,
     /// Rolling queue time p50 (seconds) history per model key (endpoint|model).
-    pub queue_history: HashMap<String, VecDeque<f64>>,
-    pub history_len: usize,
+    pub queue_history: HashMap<String, History>,
     /// The llm-switch served model seen on the previous draw, for swap
     /// detection.
     pub last_seen_model: Option<String>,
@@ -39,21 +47,6 @@ pub struct UiState {
     /// When true the middle panel is replaced by the per-client view built
     /// from the nginx access log (toggled with `c`).
     pub clients: bool,
-}
-
-impl Default for UiState {
-    fn default() -> Self {
-        Self {
-            tps_history: HashMap::new(),
-            kv_history: HashMap::new(),
-            queue_history: HashMap::new(),
-            history_len: 90,
-            last_seen_model: None,
-            swap_flash_until: None,
-            detail: false,
-            clients: false,
-        }
-    }
 }
 
 pub fn draw(f: &mut Frame, snap: &Snapshot, state: &mut UiState) {
@@ -288,11 +281,11 @@ fn draw_models(f: &mut Frame, area: Rect, snap: &Snapshot, state: &mut UiState) 
         };
         let tps_spark = match total_tps {
             Some(tps) => {
-                let hist = state.tps_history.entry(key.clone()).or_default();
-                hist.push_back(tps);
-                while hist.len() > state.history_len {
-                    hist.pop_front();
-                }
+                let hist = state
+                    .tps_history
+                    .entry(key.clone())
+                    .or_insert_with(|| History::new(SPARK_HISTORY_LEN));
+                hist.push(tps);
                 sparkline(hist.iter().copied(), 100.0)
             }
             None => String::new(),
@@ -301,11 +294,11 @@ fn draw_models(f: &mut Frame, area: Rect, snap: &Snapshot, state: &mut UiState) 
         // KV-cache usage % sparkline on the fixed 0..100 scale.
         let kv_pct = m.kv_cache_perc * 100.0;
         let kv_spark = {
-            let hist = state.kv_history.entry(key.clone()).or_default();
-            hist.push_back(kv_pct);
-            while hist.len() > state.history_len {
-                hist.pop_front();
-            }
+            let hist = state
+                .kv_history
+                .entry(key.clone())
+                .or_insert_with(|| History::new(SPARK_HISTORY_LEN));
+            hist.push(kv_pct);
             sparkline(hist.iter().copied(), 100.0)
         };
 
@@ -313,12 +306,12 @@ fn draw_models(f: &mut Frame, area: Rect, snap: &Snapshot, state: &mut UiState) 
         // window max always maps to the top ramp step.
         let q_spark = match m.queue_p50 {
             Some(q) => {
-                let hist = state.queue_history.entry(key.clone()).or_default();
-                hist.push_back(q);
-                while hist.len() > state.history_len {
-                    hist.pop_front();
-                }
-                let hi = hist.iter().cloned().fold(0.0f64, f64::max);
+                let hist = state
+                    .queue_history
+                    .entry(key.clone())
+                    .or_insert_with(|| History::new(SPARK_HISTORY_LEN));
+                hist.push(q);
+                let hi = hist.iter().copied().fold(0.0f64, f64::max);
                 sparkline(hist.iter().copied(), hi)
             }
             None => String::new(),
