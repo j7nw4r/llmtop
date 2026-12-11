@@ -49,6 +49,14 @@ struct Cli {
     #[arg(long)]
     watch: bool,
 
+    /// Print the addressable alert metric list and exit
+    #[arg(long)]
+    print_metrics: bool,
+
+    /// Disable the built-in default alert rules
+    #[arg(long)]
+    no_default_alerts: bool,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -83,6 +91,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
+    if cli.print_metrics {
+        // Dump the canonical metric list rules can address, for
+        // discoverability when writing [[alert]] rules.
+        for m in alerts::metric_catalog() {
+            println!("{:<16} {:<9} {}", m.name, m.scope.name(), m.description);
+        }
+        return Ok(());
+    }
+
     // Precedence: CLI flags > config file > built-in defaults.
     let cli_args = config::CliArgs {
         dcgm: cli.dcgm,
@@ -107,6 +124,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         None => None,
     };
     let settings = config::resolve(&cli_args, file.as_ref());
+
+    // Validate the alert rules at startup so a bad config fails fast.
+    // The engine and the active modes consume the list in follow-up epic
+    // issues; here it only proves the config is valid.
+    let _active_rules = match config::alert_rules(file.as_ref(), !cli.no_default_alerts) {
+        Ok(rules) => rules,
+        Err(e) => {
+            eprintln!("llmtop: {e}");
+            std::process::exit(1);
+        }
+    };
 
     let dcgm = settings.dcgm;
     let vllm: Vec<String> = settings.vllm.split(',').map(str::to_string).collect();
@@ -350,6 +378,16 @@ mod cli_tests {
                 "completion {name} should parse"
             );
         }
+    }
+
+    #[test]
+    fn print_metrics_and_no_default_alerts_flags_parse() {
+        let cli = parse(&["llmtop", "--print-metrics", "--no-default-alerts"]);
+        assert!(cli.print_metrics);
+        assert!(cli.no_default_alerts);
+        let plain = parse(&["llmtop"]);
+        assert!(!plain.print_metrics);
+        assert!(!plain.no_default_alerts);
     }
 
     #[test]
