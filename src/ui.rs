@@ -154,19 +154,28 @@ fn bar(pct: f64, width: usize, color: Color) -> Span<'static> {
     Span::styled(s, Style::new().fg(color))
 }
 
-/// True when the llm-switch served model moved from one known value to a
-/// different one. The first observation (None -> Some) seeds state without
-/// flashing.
+/// True when the served model moved from one known value to a different
+/// known one. Unknown samples (None) on either side are not swaps: the
+/// first observation seeds state, and a gap in the state file leaves the
+/// last known model in place so a returning model still flashes.
 fn swap_detected(prev: &Option<String>, cur: &Option<String>) -> bool {
-    prev.is_some() && prev != cur
+    match (prev, cur) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
+    }
 }
 
 fn draw_models(f: &mut Frame, area: Rect, snap: &Snapshot, state: &mut UiState) {
-    // Detect llm-switch model swaps and (re)start the flash window.
+    // Detect llm-switch model swaps and (re)start the flash window. A
+    // missing or unreadable state file (None) is not a model change: it
+    // leaves the last known model in place, so a model that returns after
+    // a gap still flashes against it.
     if swap_detected(&state.last_seen_model, &snap.served_model) {
         state.swap_flash_until = Some(Instant::now() + SWAP_FLASH);
     }
-    state.last_seen_model = snap.served_model.clone();
+    if let Some(cur) = &snap.served_model {
+        state.last_seen_model = Some(cur.clone());
+    }
     let flashing = state
         .swap_flash_until
         .map(|until| Instant::now() < until)
@@ -656,8 +665,9 @@ mod issue6_ui_tests {
         assert!(!swap_detected(&qwen, &qwen));
         // A different model is a swap.
         assert!(swap_detected(&qwen, &inkling));
-        // The state file disappearing (Some -> None) is a swap.
-        assert!(swap_detected(&qwen, &none));
+        // The state file becoming unknown (Some -> None) is not a model
+        // change, so it does not flash.
+        assert!(!swap_detected(&qwen, &none));
         // Still unknown is not a swap.
         assert!(!swap_detected(&none, &none));
     }
@@ -686,5 +696,23 @@ mod issue6_ui_tests {
         ]);
         assert!(text.contains('⇄'), "swap flash missing: {text}");
         assert!(text.contains("inkling"), "new model missing: {text}");
+    }
+
+    #[test]
+    fn unknown_sample_keeps_last_known_model() {
+        let mut state = UiState::default();
+        let mut terminal = Terminal::new(TestBackend::new(400, 24)).unwrap();
+        // Seed the known model.
+        terminal
+            .draw(|f| draw(f, &snap_with_served(Some("qwen")), &mut state))
+            .unwrap();
+        assert_eq!(state.last_seen_model.as_deref(), Some("qwen"));
+        // An unknown sample (missing or unreadable state file) must not
+        // forget the last known model, or a model that returns after a gap
+        // would be treated as a first observation and never flash.
+        terminal
+            .draw(|f| draw(f, &snap_with_served(None), &mut state))
+            .unwrap();
+        assert_eq!(state.last_seen_model.as_deref(), Some("qwen"));
     }
 }
