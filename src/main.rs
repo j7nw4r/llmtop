@@ -70,6 +70,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         std::thread::sleep(Duration::from_millis(600));
         let mut b = metrics::poll_once(&client, &dcgm, &vllm, &mut tok_state, &mut hist_state);
         b.served_model = served_model();
+        metrics::attach_served_models_from_config(&mut b);
         println!("{b:#?}");
         let _ = a;
         return Ok(());
@@ -86,6 +87,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             let mut snap =
                 metrics::poll_once(&client, &dcgm, &vllm, &mut tok_state, &mut hist_state);
             snap.served_model = served_model();
+            metrics::attach_served_models_from_config(&mut snap);
             if tx.send(snap).is_err() {
                 break;
             }

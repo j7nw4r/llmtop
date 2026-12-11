@@ -107,8 +107,17 @@ fn draw_gpus(f: &mut Frame, area: Rect, snap: &Snapshot) {
     }
 
     // One row per GPU: name | util bar | mem-copy bar | VRAM | temp | power
-    // Fixed text overhead per row ≈ 63 cols; split the remainder across 3 bars.
-    let bar_w = ((inner.width as usize).saturating_sub(66) / 3).clamp(6, 32);
+    // Fixed text overhead per row ≈ 63 cols plus the served-model label;
+    // split the remainder across 3 bars. The label field is padded to a
+    // common width so the bars line up across rows.
+    let annot_w = snap
+        .gpus
+        .iter()
+        .filter_map(|g| g.model.as_deref())
+        .map(|m| 4 + truncate(m, 16).chars().count())
+        .max()
+        .unwrap_or(0);
+    let bar_w = ((inner.width as usize).saturating_sub(66 + annot_w) / 3).clamp(6, 32);
     let mut lines: Vec<Line> = Vec::new();
     for g in &snap.gpus {
         let vram = if g.fb_total_mib > 0.0 {
@@ -116,11 +125,14 @@ fn draw_gpus(f: &mut Frame, area: Rect, snap: &Snapshot) {
         } else {
             0.0
         };
+        let mut name = format!("GPU{}", g.index);
+        if let Some(m) = &g.model {
+            name.push_str(&format!(" -> {}", truncate(m, 16)));
+        }
+        let field = 5 + annot_w;
+        name.push_str(&" ".repeat(field.saturating_sub(name.chars().count())));
         lines.push(Line::from(vec![
-            Span::styled(
-                format!("GPU{} ", g.index),
-                Style::new().bold().fg(Color::Cyan),
-            ),
+            Span::styled(name, Style::new().bold().fg(Color::Cyan)),
             Span::styled("util ", Style::new().dim()),
             bar(g.util_pct, bar_w, heat(g.util_pct)),
             Span::styled(format!(" {:>3.0}%  copy ", g.util_pct), Style::new().dim()),
@@ -714,5 +726,69 @@ mod issue6_ui_tests {
             .draw(|f| draw(f, &snap_with_served(None), &mut state))
             .unwrap();
         assert_eq!(state.last_seen_model.as_deref(), Some("qwen"));
+    }
+}
+
+#[cfg(test)]
+mod issue7_ui_tests {
+    use super::*;
+    use crate::metrics::GpuStats;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn buffer_text(snap: &Snapshot) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(220, 24)).unwrap();
+        let mut state = UiState::default();
+        terminal.draw(|f| draw(f, snap, &mut state)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn draw_labels_gpu_rows_with_their_model() {
+        let snap = Snapshot {
+            gpus: vec![
+                GpuStats {
+                    index: 0,
+                    ..Default::default()
+                },
+                GpuStats {
+                    index: 1,
+                    model: Some("qwen4-35b-a3b".to_string()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let text = buffer_text(&snap);
+        assert!(text.contains("GPU0"), "GPU row missing: {text}");
+        assert!(
+            text.contains("GPU1 -> qwen4-35b-a3b"),
+            "model label missing: {text}"
+        );
+    }
+
+    #[test]
+    fn draw_truncates_long_model_names() {
+        let long = "a-very-long-model-name-xyz";
+        let snap = Snapshot {
+            gpus: vec![GpuStats {
+                index: 0,
+                model: Some(long.to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let text = buffer_text(&snap);
+        // Truncated to 16 chars with an ellipsis.
+        assert!(
+            text.contains("GPU0 -> a-very-long-mod…"),
+            "truncated label missing: {text}"
+        );
+        assert!(!text.contains(long), "full name must not render: {text}");
     }
 }
