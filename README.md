@@ -9,6 +9,7 @@
 - **Embeddings**: Triton Inference Server rows render in the same Models table: the pending request count in RUN, the inference rate in GEN (diffed from the `nv_inference_exec_count` counter), and the mean queue time and mean request time in QUEUE and E2E (from the cumulative `nv_inference_queue_duration_us` and `nv_inference_request_duration_us` counters, divided by the `nv_inference_request_success` delta). Triton exports cumulative counters, not histograms, so both percentile slots show the mean — scraped from each Triton's metrics endpoint.
 - **Model swaps**: `llm-switch` serves one model at a time. llmtop watches `~/.config/llm-switch/last`, labels the Models panel with the served model, and flashes the title when it changes.
 - **GPU mapping**: each GPU row is labeled with the model it serves (e.g. `GPU1 -> qwen4-35b-a3b`), joined from the per-profile placement in `~/.config/llm-switch/<model>-gpu` (`0`, `1`, `both`, or `tp2`) and the running vLLM engine rows.
+- **Clients** (`c` key): vLLM doesn't label requests by client, so per-client activity is inferred from the nginx access log in front of the LLM endpoints (`--nginx PATH`): requests per client in the last 60 s, each client's share of the request volume, an estimated tok/s (the share applied to the measured token counters), and seconds since the last request. Only `/v1/...` routes count as LLM traffic.
 
 No instrumentation required: everything comes from metrics endpoints that vLLM, Triton, and DCGM already expose.
 
@@ -19,6 +20,7 @@ llmtop                                  # defaults below
 llmtop --vllm http://127.0.0.1:8104/metrics
 llmtop --vllm http://h1:8104/metrics,http://h2:8107/metrics --dcgm http://h1:9400/metrics
 llmtop --triton http://127.0.0.1:8105/metrics   # embeddings server
+llmtop --nginx /var/log/nginx/access.log    # per-client attribution
 llmtop --interval 200                   # faster refresh (ms)
 llmtop --once                           # debug: print one snapshot as JSON-ish and exit
 ```
@@ -28,16 +30,13 @@ Triton on `:8105` and `:8106`.
 Endpoints that are down (e.g. the model `llm-switch` isn't running) show as dim
 `down:` in the status bar rather than an error.
 
-Keys: `q` / `Esc` quit.
+Keys: `q` / `Esc` quit, `d` per-model detail, `c` per-client view.
 
 ## Layout
 
 | File | Purpose |
 |---|---|
 | `src/metrics.rs` | Prometheus text parser + DCGM/vLLM/Triton fetchers, tok/s counter diffing |
+| `src/nginx.rs` | nginx access-log parser, per-client aggregation and token estimates |
 | `src/ui.rs` | ratatui rendering (bars, sparklines, colors) |
 | `src/main.rs` | CLI, poller thread, event loop |
-
-## Ideas for later
-
-- Per-client attribution from nginx access logs (vLLM doesn't label requests by client).

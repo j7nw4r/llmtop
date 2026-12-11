@@ -1,4 +1,5 @@
 mod metrics;
+mod nginx;
 mod ui;
 
 use std::{
@@ -34,6 +35,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut dcgm = DEFAULT_DCGM.to_string();
     let mut vllm: Vec<String> = DEFAULT_VLLM.iter().map(|s| s.to_string()).collect();
     let mut triton: Vec<String> = DEFAULT_TRITON.iter().map(|s| s.to_string()).collect();
+    let mut nginx: Option<String> = None;
     let mut interval_ms: u64 = 500;
     let mut once = false;
 
@@ -56,6 +58,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                     triton = a.split(',').map(|s| s.to_string()).collect();
                 }
             }
+            "--nginx" => {
+                i += 1;
+                nginx = args.get(i).cloned();
+            }
             "--interval" => {
                 i += 1;
                 if let Some(a) = args.get(i).and_then(|s| s.parse().ok()) {
@@ -64,7 +70,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             "--once" => once = true,
             "-h" | "--help" => {
-                println!("usage: llmtop [--dcgm URL] [--vllm URL1,URL2] [--triton URL1,URL2] [--interval MS] [--once]");
+                println!("usage: llmtop [--dcgm URL] [--vllm URL1,URL2] [--triton URL1,URL2] [--nginx PATH] [--interval MS] [--once]");
                 return Ok(());
             }
             other => return Err(format!("unknown argument: {other}").into()),
@@ -99,6 +105,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         );
         b.served_model = served_model();
         metrics::attach_served_models_from_config(&mut b);
+        metrics::attach_clients(
+            &mut b,
+            nginx.as_deref().map(std::path::Path::new),
+            &mut nginx::NginxState::new(),
+        );
         println!("{b:#?}");
         let _ = a;
         return Ok(());
@@ -111,6 +122,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         let mut tok_state: metrics::RateState = metrics::RateState::new();
         let mut hist_state = metrics::HistWindow::new();
         let mut triton_state = metrics::TritonState::new();
+        let mut nginx_state = nginx::NginxState::new();
+        let nginx_path = nginx.map(std::path::PathBuf::from);
         loop {
             let started = Instant::now();
             let mut snap = metrics::poll_once(
@@ -124,6 +137,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             );
             snap.served_model = served_model();
             metrics::attach_served_models_from_config(&mut snap);
+            metrics::attach_clients(&mut snap, nginx_path.as_deref(), &mut nginx_state);
             if tx.send(snap).is_err() {
                 break;
             }
@@ -173,7 +187,14 @@ fn run(
                 if key.kind == KeyEventKind::Press {
                     match key.code {
                         KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
-                        KeyCode::Char('d') => state.detail = !state.detail,
+                        KeyCode::Char('d') => {
+                            state.detail = !state.detail;
+                            state.clients = false;
+                        }
+                        KeyCode::Char('c') => {
+                            state.clients = !state.clients;
+                            state.detail = false;
+                        }
                         _ => {}
                     }
                 }

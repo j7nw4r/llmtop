@@ -7,6 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::nginx;
+
 #[derive(Debug, Clone, Default)]
 pub struct GpuStats {
     pub index: usize,
@@ -70,6 +72,9 @@ pub struct Snapshot {
     /// The model llm-switch last served, read from
     /// `~/.config/llm-switch/last`; None when the file is missing or empty.
     pub served_model: Option<String>,
+    /// Per-client activity inferred from the nginx access log (the `c`
+    /// view); empty when no log source is configured.
+    pub clients: Vec<nginx::ClientStats>,
 }
 
 /// Path of llm-switch's "last served model" state file, or None when the
@@ -171,6 +176,47 @@ pub fn read_last_model(path: &Path) -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+/// Sum of the measured prompt and generation token rates across all
+/// models, in tokens/s.
+pub fn total_token_rate(models: &[ModelStats]) -> f64 {
+    models
+        .iter()
+        .map(|m| m.prompt_tps.unwrap_or(0.0) + m.gen_tps.unwrap_or(0.0))
+        .sum()
+}
+
+/// Current wall time in unix seconds.
+fn epoch_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Read the nginx access log (when a path is configured), aggregate
+/// per-client activity over the recent window, and correlate each client's
+/// request share with the measured total token rate. Fills the snapshot's
+/// client rows for the `c` view.
+pub fn attach_clients(
+    snap: &mut Snapshot,
+    nginx_path: Option<&Path>,
+    state: &mut nginx::NginxState,
+) {
+    attach_clients_at(snap, nginx_path, state, epoch_now());
+}
+
+/// `attach_clients` with an explicit clock, for tests.
+fn attach_clients_at(
+    snap: &mut Snapshot,
+    nginx_path: Option<&Path>,
+    state: &mut nginx::NginxState,
+    now: i64,
+) {
+    let mut clients = nginx::poll_clients(nginx_path, state, now, nginx::CLIENT_WINDOW);
+    nginx::attach_token_estimates(&mut clients, total_token_rate(&snap.models));
+    snap.clients = clients;
 }
 
 /// Minimal Prometheus text-format parser: returns (name, labels, value).
@@ -1414,5 +1460,63 @@ vllm:spec_decode_num_drafts 80
         );
         let rate = spec_decode_acceptance_rate("m1", &r).unwrap();
         assert!((rate - 0.5).abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod issue10_tests {
+    use super::*;
+
+    #[test]
+    fn total_token_rate_sums_prompt_and_generation_rates() {
+        let models = vec![
+            ModelStats {
+                prompt_tps: Some(10.0),
+                gen_tps: Some(20.0),
+                ..Default::default()
+            },
+            ModelStats {
+                prompt_tps: Some(5.0),
+                gen_tps: None,
+                ..Default::default()
+            },
+            ModelStats::default(),
+        ];
+        assert!((total_token_rate(&models) - 35.0).abs() < 1e-9);
+        assert_eq!(total_token_rate(&[]), 0.0);
+    }
+
+    #[test]
+    fn attach_clients_fills_snapshot_rows_from_the_log() {
+        // Fixed clock: now = 100 s, one request at 95 s, inside the
+        // 60 s window.
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("llmtop-issue10-attach-{}.log", std::process::id()));
+        std::fs::write(
+            &path,
+            "10.0.0.9 - - [01/Jan/1970:00:01:35 +0000] \"POST /v1/chat/completions HTTP/1.1\" 200 5 \"-\" \"-\"\n",
+        )
+        .unwrap();
+        let mut snap = Snapshot {
+            models: vec![ModelStats {
+                prompt_tps: Some(20.0),
+                gen_tps: Some(20.0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        attach_clients_at(&mut snap, Some(&path), &mut nginx::NginxState::new(), 100);
+        std::fs::remove_file(&path).ok();
+        assert_eq!(snap.clients.len(), 1);
+        assert_eq!(snap.clients[0].client, "10.0.0.9");
+        assert_eq!(snap.clients[0].last_seen_ago, 5);
+        assert!((snap.clients[0].est_tps.unwrap() - 40.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn attach_clients_empty_without_a_log_path() {
+        let mut snap = Snapshot::default();
+        attach_clients(&mut snap, None, &mut nginx::NginxState::new());
+        assert!(snap.clients.is_empty());
     }
 }

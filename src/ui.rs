@@ -36,6 +36,9 @@ pub struct UiState {
     /// When true the Models panel is replaced by the per-model detail page
     /// (toggled with `d`).
     pub detail: bool,
+    /// When true the middle panel is replaced by the per-client view built
+    /// from the nginx access log (toggled with `c`).
+    pub clients: bool,
 }
 
 impl Default for UiState {
@@ -48,6 +51,7 @@ impl Default for UiState {
             last_seen_model: None,
             swap_flash_until: None,
             detail: false,
+            clients: false,
         }
     }
 }
@@ -64,7 +68,9 @@ pub fn draw(f: &mut Frame, snap: &Snapshot, state: &mut UiState) {
         .split(f.area());
 
     draw_gpus(f, outer[0], snap);
-    if state.detail {
+    if state.clients {
+        draw_clients(f, outer[1], snap);
+    } else if state.detail {
         draw_detail(f, outer[1], snap);
     } else {
         draw_models(f, outer[1], snap, state);
@@ -434,6 +440,62 @@ fn draw_detail(f: &mut Frame, area: Rect, snap: &Snapshot) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
+/// Per-client activity inferred from the nginx access log: the "process
+/// list" for LLM traffic. Toggled with `c`.
+fn draw_clients(f: &mut Frame, area: Rect, snap: &Snapshot) {
+    let block = Block::new()
+        .title(" Clients ")
+        .borders(Borders::ALL)
+        .border_style(Style::new().dim());
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    if snap.clients.is_empty() {
+        f.render_widget(
+            Paragraph::new("no client requests in the last 60s (start with --nginx PATH)").dim(),
+            inner,
+        );
+        return;
+    }
+
+    let mut lines = Vec::new();
+    lines.push(Line::from(vec![Span::styled(
+        format!(
+            "{:<24} {:>6} {:>6} {:>9} {:>7}",
+            "CLIENT", "REQ", "SHARE", "EST TOK/S", "LAST"
+        ),
+        Style::new().bold().dim(),
+    )]));
+
+    for c in snap
+        .clients
+        .iter()
+        .take(inner.height.saturating_sub(1) as usize)
+    {
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{:<24}", truncate(&c.client, 24)),
+                Style::new().fg(Color::Cyan).bold(),
+            ),
+            Span::styled(format!("{:>6} ", c.requests), Style::new().fg(Color::Green)),
+            Span::styled(format!("{:>5.0}% ", c.share * 100.0), Style::new().dim()),
+            Span::styled(
+                format!(
+                    "{:>9}  ",
+                    c.est_tps.map(|v| format!("{v:.1}")).unwrap_or("-".into())
+                ),
+                Style::new().fg(if c.est_tps.is_some() {
+                    Color::Magenta
+                } else {
+                    Color::DarkGray
+                }),
+            ),
+            Span::styled(format!("{}s ago", c.last_seen_ago), Style::new().dim()),
+        ]));
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
 fn draw_status(f: &mut Frame, area: Rect, snap: &Snapshot) {
     // Connection-refused is normal for endpoints whose model isn't running;
     // show those compactly as "port N idle" instead of the full error text.
@@ -460,6 +522,7 @@ fn draw_status(f: &mut Frame, area: Rect, snap: &Snapshot) {
     let mut spans = vec![
         Span::styled(" q quit ", Style::new().fg(Color::Black).bg(Color::Gray)),
         Span::styled(" d detail ", Style::new().fg(Color::Black).bg(Color::Gray)),
+        Span::styled(" c clients ", Style::new().fg(Color::Black).bg(Color::Gray)),
         Span::styled(" ", Style::new()),
     ];
     if !hard.is_empty() {
@@ -1006,5 +1069,94 @@ mod issue8_ui_tests {
         assert_eq!(pair_ms(Some(0.02), Some(0.1)), "20.0/100.0 ms");
         assert_eq!(pair_ms(None, None), "-");
         assert_eq!(pair_ms(Some(0.5), None), "-");
+    }
+}
+
+#[cfg(test)]
+mod issue10_ui_tests {
+    use super::*;
+    use crate::nginx::ClientStats;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn draw_with(state: &mut UiState, snap: &Snapshot) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(220, 24)).unwrap();
+        terminal.draw(|f| draw(f, snap, state)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    fn clients_snap() -> Snapshot {
+        Snapshot {
+            clients: vec![
+                ClientStats {
+                    client: "10.0.0.7".to_string(),
+                    requests: 12,
+                    share: 0.75,
+                    est_tps: Some(30.0),
+                    last_seen_ago: 3,
+                },
+                ClientStats {
+                    client: "10.0.0.8".to_string(),
+                    requests: 4,
+                    share: 0.25,
+                    est_tps: None,
+                    last_seen_ago: 40,
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn clients_view_renders_client_rows() {
+        let mut state = UiState {
+            clients: true,
+            ..Default::default()
+        };
+        let text = draw_with(&mut state, &clients_snap());
+        assert!(text.contains("CLIENT"), "header missing: {text}");
+        assert!(text.contains("10.0.0.7"), "client row missing: {text}");
+        assert!(text.contains("30.0"), "estimated rate missing: {text}");
+        assert!(text.contains("3s ago"), "last-seen missing: {text}");
+        // No measured token rate: a dash, not a number.
+        assert!(text.contains('-'), "dash missing: {text}");
+    }
+
+    #[test]
+    fn clients_view_shows_placeholder_when_empty() {
+        let mut state = UiState {
+            clients: true,
+            ..Default::default()
+        };
+        let text = draw_with(&mut state, &Snapshot::default());
+        assert!(
+            text.contains("no client requests"),
+            "placeholder missing: {text}"
+        );
+        assert!(!text.contains("CLIENT"), "header leaked: {text}");
+    }
+
+    #[test]
+    fn default_view_does_not_render_clients_panel() {
+        let text = draw_with(&mut UiState::default(), &clients_snap());
+        assert!(
+            !text.contains("CLIENT"),
+            "clients header leaked into the default view: {text}"
+        );
+        assert!(
+            !text.contains("10.0.0.7"),
+            "client row leaked into the default view: {text}"
+        );
+    }
+
+    #[test]
+    fn status_bar_lists_the_clients_key() {
+        let text = draw_with(&mut UiState::default(), &Snapshot::default());
+        assert!(text.contains("c clients"), "key hint missing: {text}");
     }
 }
