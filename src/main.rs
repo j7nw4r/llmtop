@@ -2,7 +2,6 @@ mod metrics;
 mod ui;
 
 use std::{
-    collections::HashMap,
     error::Error,
     sync::mpsc,
     time::{Duration, Instant},
@@ -60,7 +59,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     if once {
         // Debug mode: poll twice (so tok/s diffs exist) and dump the snapshot.
         let client = reqwest::blocking::Client::new();
-        let mut tok_state = HashMap::new();
+        let mut tok_state = metrics::RateState::new();
         let mut hist_state = metrics::HistWindow::new();
         let a = metrics::poll_once(&client, &dcgm, &vllm, &mut tok_state, &mut hist_state);
         std::thread::sleep(Duration::from_millis(600));
@@ -74,7 +73,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let client = reqwest::blocking::Client::new();
-        let mut tok_state: HashMap<String, (f64, Instant)> = HashMap::new();
+        let mut tok_state: metrics::RateState = metrics::RateState::new();
         let mut hist_state = metrics::HistWindow::new();
         loop {
             let started = Instant::now();
