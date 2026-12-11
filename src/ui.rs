@@ -17,6 +17,10 @@ const SPARK: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'
 pub struct UiState {
     /// Rolling tok/s history per model key (endpoint|model).
     pub tps_history: HashMap<String, VecDeque<f64>>,
+    /// Rolling KV-cache usage % history per model key (endpoint|model).
+    pub kv_history: HashMap<String, VecDeque<f64>>,
+    /// Rolling queue time p50 (seconds) history per model key (endpoint|model).
+    pub queue_history: HashMap<String, VecDeque<f64>>,
     pub history_len: usize,
 }
 
@@ -24,6 +28,8 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             tps_history: HashMap::new(),
+            kv_history: HashMap::new(),
+            queue_history: HashMap::new(),
             history_len: 90,
         }
     }
@@ -53,6 +59,22 @@ fn heat(pct: f64) -> Color {
     } else {
         Color::Green
     }
+}
+
+/// Map one sample onto the sparkline ramp on a 0..=hi scale; clamps to the
+/// ramp ends and renders a flat bottom step when the scale is zero.
+fn spark_char(v: f64, hi: f64) -> char {
+    let i = if hi > 0.0 {
+        v / hi * (SPARK.len() - 1) as f64
+    } else {
+        0.0
+    };
+    SPARK[i.clamp(0.0, (SPARK.len() - 1) as f64) as usize]
+}
+
+/// Render history samples as a sparkline on a 0..=hi scale.
+fn sparkline(vals: impl Iterator<Item = f64>, hi: f64) -> String {
+    vals.map(|v| spark_char(v, hi)).collect()
 }
 
 fn draw_gpus(f: &mut Frame, area: Rect, snap: &Snapshot) {
@@ -153,29 +175,51 @@ fn draw_models(f: &mut Frame, area: Rect, snap: &Snapshot, state: &mut UiState) 
 
     for m in &snap.models {
         let key = format!("{}|{}", m.endpoint, m.model);
-        let hist = state.tps_history.entry(key).or_default();
-        // Sparkline tracks the blended rate: prompt + generation tok/s.
+
+        // Tok/s sparkline tracks the blended rate: prompt + generation tok/s.
         let total_tps = match (m.prompt_tps, m.gen_tps) {
             (Some(a), Some(b)) => Some(a + b),
             (Some(a), None) => Some(a),
             (None, Some(b)) => Some(b),
             (None, None) => None,
         };
-        if let Some(tps) = total_tps {
-            hist.push_back(tps);
+        let tps_spark = match total_tps {
+            Some(tps) => {
+                let hist = state.tps_history.entry(key.clone()).or_default();
+                hist.push_back(tps);
+                while hist.len() > state.history_len {
+                    hist.pop_front();
+                }
+                sparkline(hist.iter().copied(), 100.0)
+            }
+            None => String::new(),
+        };
+
+        // KV-cache usage % sparkline on the fixed 0..100 scale.
+        let kv_pct = m.kv_cache_perc * 100.0;
+        let kv_spark = {
+            let hist = state.kv_history.entry(key.clone()).or_default();
+            hist.push_back(kv_pct);
             while hist.len() > state.history_len {
                 hist.pop_front();
             }
-        }
+            sparkline(hist.iter().copied(), 100.0)
+        };
 
-        let kv_pct = m.kv_cache_perc * 100.0;
-        let spark = hist
-            .iter()
-            .map(|&v| {
-                let i = (v / 100.0 * (SPARK.len() - 1) as f64).clamp(0.0, 7.0) as usize;
-                SPARK[i]
-            })
-            .collect::<String>();
+        // Queue time sparkline in seconds; the scale is relative so the
+        // window max always maps to the top ramp step.
+        let q_spark = match m.queue_p50 {
+            Some(q) => {
+                let hist = state.queue_history.entry(key.clone()).or_default();
+                hist.push_back(q);
+                while hist.len() > state.history_len {
+                    hist.pop_front();
+                }
+                let hi = hist.iter().cloned().fold(0.0f64, f64::max);
+                sparkline(hist.iter().copied(), hi)
+            }
+            None => String::new(),
+        };
 
         lines.push(Line::from(vec![
             Span::styled(
@@ -248,7 +292,12 @@ fn draw_models(f: &mut Frame, area: Rect, snap: &Snapshot, state: &mut UiState) 
                     Color::DarkGray
                 }),
             ),
-            Span::styled(spark, Style::new().fg(Color::Magenta).dim()),
+            Span::styled(
+                format!("tps {tps_spark}"),
+                Style::new().fg(Color::Magenta).dim(),
+            ),
+            Span::styled(format!("  kv {kv_spark}"), Style::new().fg(heat(kv_pct))),
+            Span::styled(format!("  q {q_spark}"), Style::new().fg(Color::Blue).dim()),
         ]));
     }
     f.render_widget(Paragraph::new(lines), inner);
@@ -382,6 +431,91 @@ mod tests {
             .zip(text.chars().skip(1))
             .any(|(a, b)| a == '/' && (b.is_ascii_digit() || b == '.'));
         assert!(!has_pair, "unexpected p50/p99 pair: {text}");
+    }
+}
+
+#[cfg(test)]
+mod issue5_ui_tests {
+    use super::*;
+    use crate::metrics::ModelStats;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn spark_char_maps_and_clamps() {
+        assert_eq!(spark_char(0.0, 100.0), '▁');
+        assert_eq!(spark_char(100.0, 100.0), '█');
+        // 50% of the ramp truncates to step 3.
+        assert_eq!(spark_char(50.0, 100.0), '▄');
+        assert_eq!(spark_char(-5.0, 100.0), '▁');
+        assert_eq!(spark_char(150.0, 100.0), '█');
+        // Zero scale: flat bottom step, no panic.
+        assert_eq!(spark_char(5.0, 0.0), '▁');
+    }
+
+    #[test]
+    fn sparkline_renders_one_char_per_sample() {
+        let s = sparkline([0.0, 50.0, 100.0].into_iter(), 100.0);
+        assert_eq!(s.chars().count(), 3);
+        assert_eq!(s, "▁▄█");
+        assert_eq!(sparkline(std::iter::empty(), 100.0), "");
+    }
+
+    fn buffer_text(snaps: &[Snapshot]) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(400, 24)).unwrap();
+        let mut state = UiState::default();
+        for snap in snaps {
+            terminal.draw(|f| draw(f, snap, &mut state)).unwrap();
+        }
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    fn model_snap(kv: f64, queue_p50: Option<f64>) -> Snapshot {
+        Snapshot {
+            models: vec![ModelStats {
+                model: "m1".to_string(),
+                endpoint: "http://127.0.0.1:8104/metrics".to_string(),
+                kv_cache_perc: kv,
+                queue_p50,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn draw_renders_kv_and_queue_sparklines() {
+        // KV 50% maps to step 3 of the ramp; queue sits at the window max.
+        let snap = model_snap(0.5, Some(0.2));
+        let text = buffer_text(&[snap.clone(), snap]);
+        assert!(text.contains('▄'), "KV sparkline missing: {text}");
+        assert!(text.contains('█'), "queue sparkline missing: {text}");
+        assert!(text.contains("tps "), "tps label missing: {text}");
+        assert!(text.contains("kv "), "kv label missing: {text}");
+    }
+
+    #[test]
+    fn kv_sparkline_tracks_rising_usage() {
+        let lo = model_snap(0.1, None);
+        let hi = model_snap(0.9, None);
+        let text = buffer_text(&[lo, hi]);
+        // 10% -> step 0, 90% -> step 6 of the ramp.
+        assert!(text.contains('▁'), "low KV step missing: {text}");
+        assert!(text.contains('▇'), "high KV step missing: {text}");
+    }
+
+    #[test]
+    fn queue_sparkline_absent_without_queue_samples() {
+        // No queue percentiles yet: only the KV sparkline may render.
+        let snap = model_snap(0.5, None);
+        let text = buffer_text(&[snap.clone(), snap]);
+        assert!(text.contains('▄'), "KV sparkline missing: {text}");
+        assert!(!text.contains('█'), "unexpected queue sparkline: {text}");
     }
 }
 
