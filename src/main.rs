@@ -137,6 +137,7 @@ fn run(
                 if key.kind == KeyEventKind::Press {
                     match key.code {
                         KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
+                        KeyCode::Char('d') => state.detail = !state.detail,
                         _ => {}
                     }
                 }

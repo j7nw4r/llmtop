@@ -46,6 +46,19 @@ pub struct ModelStats {
     /// Rolling-window p50/p99 end-to-end request latency in seconds.
     pub lat_p50: Option<f64>,
     pub lat_p99: Option<f64>,
+    /// Rolling-window p50/p99 inter-token latency in seconds (decode-step
+    /// latency); None until two histogram snapshots differ or the histogram
+    /// is absent.
+    pub itl_p50: Option<f64>,
+    pub itl_p99: Option<f64>,
+    /// Rolling-window p50/p99 time per output token in seconds; None until
+    /// two histogram snapshots differ or the histogram is absent.
+    pub tpot_p50: Option<f64>,
+    pub tpot_p99: Option<f64>,
+    /// Speculative decoding acceptance rate 0.0..=1.0; None when the
+    /// spec-decode counters are absent (speculative decoding disabled) or
+    /// no drafts were made.
+    pub spec_accept_rate: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -316,6 +329,21 @@ pub fn fetch_vllm(
             &m.model,
             &rows,
         );
+        (m.itl_p50, m.itl_p99) = rolling_percentiles(
+            hist_state,
+            &format!("{key}|itl"),
+            "vllm:inter_token_latency_seconds",
+            &m.model,
+            &rows,
+        );
+        (m.tpot_p50, m.tpot_p99) = rolling_percentiles(
+            hist_state,
+            &format!("{key}|tpot"),
+            "vllm:request_time_per_output_token_seconds",
+            &m.model,
+            &rows,
+        );
+        m.spec_accept_rate = spec_decode_acceptance_rate(&m.model, &rows);
     }
 
     let gen_totals = counter_totals(&rows, "vllm:generation_tokens");
@@ -422,6 +450,38 @@ pub fn prefix_cache_hit_rate(
     };
     if queries > 0.0 {
         Some(hits / queries)
+    } else {
+        None
+    }
+}
+
+/// Speculative decoding acceptance rate: accepted tokens / drafted tokens.
+/// Rows match when the `model_name` label equals the model or when the
+/// label is absent (the counters are sometimes exported server-wide).
+/// Returns None when a counter is missing or no drafts were made, so the
+/// detail view omits the row when speculative decoding is disabled.
+pub fn spec_decode_acceptance_rate(
+    model: &str,
+    rows: &[(String, HashMap<String, String>, f64)],
+) -> Option<f64> {
+    let sum = |name: &str| -> Option<f64> {
+        rows.iter()
+            .filter(|(n, l, _)| {
+                n == name
+                    && match l.get("model_name") {
+                        Some(m) => m == model,
+                        None => true,
+                    }
+            })
+            .map(|(_, _, v)| *v)
+            .reduce(|a, b| a + b)
+    };
+    let (accepted, drafts) = (
+        sum("vllm:spec_decode_num_accepted_tokens")?,
+        sum("vllm:spec_decode_num_drafts")?,
+    );
+    if drafts > 0.0 {
+        Some((accepted / drafts).clamp(0.0, 1.0))
     } else {
         None
     }
@@ -1072,5 +1132,82 @@ mod issue7_tests {
         attach_served_models(&mut gpus, &models, &placements);
         assert_eq!(gpus[0].model.as_deref(), Some("inkling-2-mini"));
         assert_eq!(gpus[1].model.as_deref(), Some("inkling-2-mini"));
+    }
+}
+
+#[cfg(test)]
+mod issue8_tests {
+    use super::*;
+
+    fn rows(text: &str) -> Vec<(String, HashMap<String, String>, f64)> {
+        parse_prom(text)
+    }
+
+    #[test]
+    fn spec_decode_acceptance_rate_is_accepted_over_drafts() {
+        let r = rows(
+            "\
+vllm:spec_decode_num_accepted_tokens{model_name=\"m1\"} 75
+vllm:spec_decode_num_drafts{model_name=\"m1\"} 100
+",
+        );
+        let rate = spec_decode_acceptance_rate("m1", &r).unwrap();
+        assert!((rate - 0.75).abs() < 1e-9);
+    }
+
+    #[test]
+    fn spec_decode_acceptance_rate_clamps_to_one() {
+        let r = rows(
+            "\
+vllm:spec_decode_num_accepted_tokens{model_name=\"m1\"} 150
+vllm:spec_decode_num_drafts{model_name=\"m1\"} 100
+",
+        );
+        let rate = spec_decode_acceptance_rate("m1", &r).unwrap();
+        assert!((rate - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn spec_decode_acceptance_rate_none_when_no_drafts() {
+        let r = rows(
+            "\
+vllm:spec_decode_num_accepted_tokens{model_name=\"m1\"} 0
+vllm:spec_decode_num_drafts{model_name=\"m1\"} 0
+",
+        );
+        assert!(spec_decode_acceptance_rate("m1", &r).is_none());
+    }
+
+    #[test]
+    fn spec_decode_acceptance_rate_none_when_spec_decode_absent() {
+        // Speculative decoding disabled: neither counter is exported.
+        let r = rows("vllm:num_requests_running{model_name=\"m1\"} 1\n");
+        assert!(spec_decode_acceptance_rate("m1", &r).is_none());
+    }
+
+    #[test]
+    fn spec_decode_acceptance_rate_matches_only_the_model() {
+        let r = rows(
+            "\
+vllm:spec_decode_num_accepted_tokens{model_name=\"m1\"} 50
+vllm:spec_decode_num_drafts{model_name=\"m1\"} 100
+vllm:spec_decode_num_accepted_tokens{model_name=\"m2\"} 90
+vllm:spec_decode_num_drafts{model_name=\"m2\"} 100
+",
+        );
+        let rate = spec_decode_acceptance_rate("m1", &r).unwrap();
+        assert!((rate - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn spec_decode_acceptance_rate_accepts_server_level_counters() {
+        let r = rows(
+            "\
+vllm:spec_decode_num_accepted_tokens 40
+vllm:spec_decode_num_drafts 80
+",
+        );
+        let rate = spec_decode_acceptance_rate("m1", &r).unwrap();
+        assert!((rate - 0.5).abs() < 1e-9);
     }
 }

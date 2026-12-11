@@ -33,6 +33,9 @@ pub struct UiState {
     pub last_seen_model: Option<String>,
     /// When the current model-swap flash expires, if one is active.
     pub swap_flash_until: Option<Instant>,
+    /// When true the Models panel is replaced by the per-model detail page
+    /// (toggled with `d`).
+    pub detail: bool,
 }
 
 impl Default for UiState {
@@ -44,6 +47,7 @@ impl Default for UiState {
             history_len: 90,
             last_seen_model: None,
             swap_flash_until: None,
+            detail: false,
         }
     }
 }
@@ -60,7 +64,11 @@ pub fn draw(f: &mut Frame, snap: &Snapshot, state: &mut UiState) {
         .split(f.area());
 
     draw_gpus(f, outer[0], snap);
-    draw_models(f, outer[1], snap, state);
+    if state.detail {
+        draw_detail(f, outer[1], snap);
+    } else {
+        draw_models(f, outer[1], snap, state);
+    }
     draw_status(f, outer[2], snap);
 }
 
@@ -367,6 +375,65 @@ fn draw_models(f: &mut Frame, area: Rect, snap: &Snapshot, state: &mut UiState) 
     f.render_widget(Paragraph::new(lines), inner);
 }
 
+/// Per-model detail page: inter-token latency, time-per-output-token, and
+/// speculative decoding acceptance rate. Toggled with `d`.
+fn draw_detail(f: &mut Frame, area: Rect, snap: &Snapshot) {
+    let block = Block::new()
+        .title(" Detail ")
+        .borders(Borders::ALL)
+        .border_style(Style::new().dim());
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    if snap.models.is_empty() {
+        f.render_widget(Paragraph::new("no vLLM endpoints reachable").dim(), inner);
+        return;
+    }
+
+    let mut lines = Vec::new();
+    lines.push(Line::from(vec![Span::styled(
+        format!(
+            "{:<28} {:<8} {:>15} {:>15} {:>9}",
+            "MODEL", "ENDPOINT", "ITL", "TPOT", "SPEC"
+        ),
+        Style::new().bold().dim(),
+    )]));
+
+    for m in &snap.models {
+        let spec = m
+            .spec_accept_rate
+            .map(|r| format!("{:.0}%", r * 100.0))
+            .unwrap_or("-".into());
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{:<28}", truncate(&m.model, 28)),
+                Style::new().fg(Color::Cyan).bold(),
+            ),
+            Span::styled(
+                format!("{:<8} ", short_port(&m.endpoint)),
+                Style::new().dim(),
+            ),
+            Span::styled(
+                format!("{:>15}  ", pair_ms(m.itl_p50, m.itl_p99)),
+                Style::new().fg(Color::Blue),
+            ),
+            Span::styled(
+                format!("{:>15}  ", pair_ms(m.tpot_p50, m.tpot_p99)),
+                Style::new().fg(Color::Blue),
+            ),
+            Span::styled(
+                format!("{:>8}", spec),
+                Style::new().fg(if m.spec_accept_rate.is_some() {
+                    Color::Green
+                } else {
+                    Color::DarkGray
+                }),
+            ),
+        ]));
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
 fn draw_status(f: &mut Frame, area: Rect, snap: &Snapshot) {
     // Connection-refused is normal for endpoints whose model isn't running;
     // show those compactly as "port N idle" instead of the full error text.
@@ -392,6 +459,7 @@ fn draw_status(f: &mut Frame, area: Rect, snap: &Snapshot) {
 
     let mut spans = vec![
         Span::styled(" q quit ", Style::new().fg(Color::Black).bg(Color::Gray)),
+        Span::styled(" d detail ", Style::new().fg(Color::Black).bg(Color::Gray)),
         Span::styled(" ", Style::new()),
     ];
     if !hard.is_empty() {
@@ -433,6 +501,16 @@ fn url_hostport(err: &str) -> Option<String> {
 fn pair(p50: Option<f64>, p99: Option<f64>) -> String {
     match (p50, p99) {
         (Some(a), Some(b)) => format!("{a:.1}/{b:.1}"),
+        _ => "-".to_string(),
+    }
+}
+
+/// "p50/p99" in milliseconds, or "-" when either value is missing. Used for
+/// inter-token latency and time-per-output-token, whose values are far below
+/// one second.
+fn pair_ms(p50: Option<f64>, p99: Option<f64>) -> String {
+    match (p50, p99) {
+        (Some(a), Some(b)) => format!("{:.1}/{:.1} ms", a * 1000.0, b * 1000.0),
         _ => "-".to_string(),
     }
 }
@@ -790,5 +868,97 @@ mod issue7_ui_tests {
             "truncated label missing: {text}"
         );
         assert!(!text.contains(long), "full name must not render: {text}");
+    }
+}
+
+#[cfg(test)]
+mod issue8_ui_tests {
+    use super::*;
+    use crate::metrics::ModelStats;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn draw_with(state: &mut UiState, snap: &Snapshot) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(220, 24)).unwrap();
+        terminal.draw(|f| draw(f, snap, state)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    fn detail_snap() -> Snapshot {
+        Snapshot {
+            models: vec![ModelStats {
+                model: "m1".to_string(),
+                endpoint: "http://127.0.0.1:8104/metrics".to_string(),
+                itl_p50: Some(0.02),
+                itl_p99: Some(0.10),
+                tpot_p50: Some(0.05),
+                tpot_p99: Some(0.20),
+                spec_accept_rate: Some(0.85),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn detail_page_renders_latency_and_spec_columns() {
+        let mut state = UiState {
+            detail: true,
+            ..Default::default()
+        };
+        let text = draw_with(&mut state, &detail_snap());
+        assert!(text.contains("ITL"), "ITL header missing: {text}");
+        assert!(text.contains("TPOT"), "TPOT header missing: {text}");
+        assert!(text.contains("SPEC"), "SPEC header missing: {text}");
+        assert!(text.contains("20.0/100.0"), "itl pair missing: {text}");
+        assert!(text.contains("50.0/200.0"), "tpot pair missing: {text}");
+        assert!(text.contains("85%"), "spec rate missing: {text}");
+    }
+
+    #[test]
+    fn detail_page_shows_dash_when_latency_absent() {
+        let snap = Snapshot {
+            models: vec![ModelStats {
+                model: "m1".to_string(),
+                endpoint: "http://127.0.0.1:8104/metrics".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut state = UiState {
+            detail: true,
+            ..Default::default()
+        };
+        let text = draw_with(&mut state, &snap);
+        assert!(text.contains("ITL"), "header missing: {text}");
+        // No latency pairs and no spec rate rendered as numbers.
+        assert!(!text.contains("ms"), "unexpected ms value: {text}");
+        assert!(!text.contains("85%"), "unexpected spec rate: {text}");
+    }
+
+    #[test]
+    fn default_view_does_not_render_detail_headers() {
+        let mut state = UiState::default();
+        let text = draw_with(&mut state, &detail_snap());
+        assert!(
+            !text.contains("TPOT"),
+            "detail headers leaked into the default view: {text}"
+        );
+        assert!(
+            !text.contains("20.0/100.0"),
+            "detail values leaked into the default view: {text}"
+        );
+    }
+
+    #[test]
+    fn pair_ms_formats_milliseconds() {
+        assert_eq!(pair_ms(Some(0.02), Some(0.1)), "20.0/100.0 ms");
+        assert_eq!(pair_ms(None, None), "-");
+        assert_eq!(pair_ms(Some(0.5), None), "-");
     }
 }
