@@ -1,4 +1,5 @@
-//! Metric sources: DCGM exporter (GPUs) and vLLM Prometheus endpoints (models).
+//! Metric sources: DCGM exporter (GPUs), vLLM Prometheus endpoints (LLM
+//! models), and Triton Inference Server metrics endpoints (embeddings).
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -365,6 +366,107 @@ pub struct TokenTotals {
     pub generation: HashMap<String, f64>,
 }
 
+/// Fetch a Triton Inference Server metrics endpoint and diff its
+/// cumulative counters against the previous sample. Returns one row per
+/// model.
+pub fn fetch_triton(
+    url: &str,
+    client: &reqwest::blocking::Client,
+    state: &mut TritonState,
+) -> Result<Vec<ModelStats>, String> {
+    let text: String = client
+        .get(url)
+        .timeout(Duration::from_secs(3))
+        .send()
+        .map_err(|e| format!("Triton {url}: {e}"))?
+        .text()
+        .map_err(|e| format!("Triton {url}: {e}"))?;
+    Ok(triton_stats(url, &text, state, Instant::now()))
+}
+
+/// Rolling counter state for Triton models: key "endpoint|model" maps to
+/// the previous sample (time, exec, success, queue_us, request_us).
+pub type TritonState = HashMap<String, (Instant, f64, f64, f64, f64)>;
+
+/// Parse a Triton metrics exposition and diff cumulative counters against
+/// the previous sample. Per model:
+///
+/// - the `nv_inference_pending_request_count` gauge feeds `running`;
+/// - the `nv_inference_exec_count` rate feeds `gen_tps` (the inference
+///   rate, req/s);
+/// - the mean queue time and the mean request time feed
+///   `queue_p50/p99` and `lat_p50/p99`, in seconds. Triton exports the
+///   duration metrics as cumulative counters, not histograms, so the mean
+///   (duration delta over the request success delta) fills both percentile
+///   slots. Both stay None until two samples exist and the success counter
+///   has moved.
+fn triton_stats(url: &str, text: &str, state: &mut TritonState, now: Instant) -> Vec<ModelStats> {
+    let rows = parse_prom(text);
+    // One row per model, in first-seen scrape order.
+    let mut names: Vec<String> = Vec::new();
+    for (n, l, _) in &rows {
+        if n != "nv_inference_exec_count" && n != "nv_inference_pending_request_count" {
+            continue;
+        }
+        if let Some(m) = l.get("model") {
+            if !names.iter().any(|x| x == m) {
+                names.push(m.clone());
+            }
+        }
+    }
+    // Sum a counter over every row of one model (versions are separate).
+    let sum = |name: &str, model: &str| -> f64 {
+        rows.iter()
+            .filter(|(n, l, _)| n == name && l.get("model").map(String::as_str) == Some(model))
+            .map(|(_, _, v)| *v)
+            .sum()
+    };
+
+    let mut models = Vec::new();
+    for model in names {
+        let exec = sum("nv_inference_exec_count", &model);
+        let success = sum("nv_inference_request_success", &model);
+        let queue_us = sum("nv_inference_queue_duration_us", &model);
+        let request_us = sum("nv_inference_request_duration_us", &model);
+        let key = format!("{url}|{model}");
+        // Counter deltas clamp resets to zero, like the vLLM paths.
+        let (gen_tps, queue_s, lat_s) = match state.get(&key) {
+            Some(&(t0, p_exec, p_success, p_queue, p_request)) => {
+                let dt = now.duration_since(t0).as_secs_f64();
+                let d_exec = (exec - p_exec).max(0.0);
+                let gen = if dt > 0.0 { Some(d_exec / dt) } else { None };
+                let d_success = (success - p_success).max(0.0);
+                let mean = |d_dur: f64| {
+                    if d_success > 0.0 {
+                        Some(d_dur / d_success / 1e6)
+                    } else {
+                        None
+                    }
+                };
+                (
+                    gen,
+                    mean((queue_us - p_queue).max(0.0)),
+                    mean((request_us - p_request).max(0.0)),
+                )
+            }
+            None => (None, None, None),
+        };
+        state.insert(key, (now, exec, success, queue_us, request_us));
+        models.push(ModelStats {
+            endpoint: url.to_string(),
+            running: sum("nv_inference_pending_request_count", &model),
+            gen_tps,
+            queue_p50: queue_s,
+            queue_p99: queue_s,
+            lat_p50: lat_s,
+            lat_p99: lat_s,
+            model,
+            ..Default::default()
+        });
+    }
+    models
+}
+
 /// Rolling per-model counter state: "endpoint|model" maps to
 /// (previous generation total, previous prompt total, sample time).
 pub type RateState = HashMap<String, (Option<f64>, Option<f64>, Instant)>;
@@ -600,8 +702,10 @@ pub fn poll_once(
     client: &reqwest::blocking::Client,
     dcgm_url: &str,
     vllm_urls: &[String],
+    triton_urls: &[String],
     tok_state: &mut RateState,
     hist_state: &mut HistWindow,
+    triton_state: &mut TritonState,
 ) -> Snapshot {
     let mut snap = Snapshot::default();
 
@@ -628,6 +732,13 @@ pub fn poll_once(
                 }
                 snap.models.append(&mut models);
             }
+            Err(e) => snap.errors.push(e),
+        }
+    }
+
+    for url in triton_urls {
+        match fetch_triton(url, client, triton_state) {
+            Ok(mut models) => snap.models.append(&mut models),
             Err(e) => snap.errors.push(e),
         }
     }
@@ -1132,6 +1243,100 @@ mod issue7_tests {
         attach_served_models(&mut gpus, &models, &placements);
         assert_eq!(gpus[0].model.as_deref(), Some("inkling-2-mini"));
         assert_eq!(gpus[1].model.as_deref(), Some("inkling-2-mini"));
+    }
+}
+
+#[cfg(test)]
+mod issue9_tests {
+    use super::*;
+
+    /// One Triton poll for a single model. The exec counter splits across
+    /// two versions to exercise per-version summing.
+    fn text(exec: u64, success: u64, queue_us: u64, request_us: u64) -> String {
+        let e1 = exec / 2;
+        let e2 = exec - e1;
+        format!(
+            "\
+nv_inference_pending_request_count{{model=\"embed-v1\",version=\"1\"}} 3
+nv_inference_exec_count{{model=\"embed-v1\",version=\"1\"}} {e1}
+nv_inference_exec_count{{model=\"embed-v1\",version=\"2\"}} {e2}
+nv_inference_request_success{{model=\"embed-v1\",version=\"1\"}} {success}
+nv_inference_queue_duration_us{{model=\"embed-v1\",version=\"1\"}} {queue_us}
+nv_inference_request_duration_us{{model=\"embed-v1\",version=\"1\"}} {request_us}
+nv_inference_exec_count{{model=\"other\",version=\"1\"}} 7
+"
+        )
+    }
+
+    #[test]
+    fn triton_stats_lists_models_with_pending_counts() {
+        let t0 = Instant::now();
+        let models = triton_stats(
+            "http://h:8105/metrics",
+            &text(120, 100, 0, 0),
+            &mut TritonState::new(),
+            t0,
+        );
+        assert_eq!(models.len(), 2);
+        let embed = models.iter().find(|m| m.model == "embed-v1").unwrap();
+        assert_eq!(embed.endpoint, "http://h:8105/metrics");
+        assert_eq!(embed.running, 3.0);
+        // First poll: no rates or latencies yet.
+        assert!(embed.gen_tps.is_none());
+        assert!(embed.queue_p50.is_none() && embed.lat_p50.is_none());
+    }
+
+    #[test]
+    fn triton_stats_empty_text_yields_no_rows() {
+        let t0 = Instant::now();
+        let models = triton_stats("http://h:8105/metrics", "", &mut TritonState::new(), t0);
+        assert!(models.is_empty());
+    }
+
+    #[test]
+    fn triton_stats_diffs_counters_into_rate_and_mean_latencies() {
+        let url = "http://h:8105/metrics";
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(2);
+        let mut state = TritonState::new();
+        triton_stats(url, &text(120, 100, 2000, 50000), &mut state, t0);
+        // Second poll: exec +100 over 2 s, success +100, durations +2000
+        // and +40000 us. Mean queue time 20 us, mean request time 400 us.
+        let models = triton_stats(url, &text(220, 200, 4000, 90000), &mut state, t1);
+        let m = models.iter().find(|m| m.model == "embed-v1").unwrap();
+        assert!((m.gen_tps.unwrap() - 50.0).abs() < 1e-9);
+        assert!((m.queue_p50.unwrap() - 20.0 / 1e6).abs() < 1e-12);
+        assert!((m.lat_p50.unwrap() - 400.0 / 1e6).abs() < 1e-12);
+        // The mean fills both percentile slots.
+        assert_eq!(m.queue_p50, m.queue_p99);
+        assert_eq!(m.lat_p50, m.lat_p99);
+    }
+
+    #[test]
+    fn triton_stats_no_latencies_without_new_requests() {
+        let url = "http://h:8105/metrics";
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(2);
+        let mut state = TritonState::new();
+        triton_stats(url, &text(120, 100, 2000, 50000), &mut state, t0);
+        // Only cached requests: durations move but success does not.
+        let models = triton_stats(url, &text(120, 100, 3000, 60000), &mut state, t1);
+        let m = models.iter().find(|m| m.model == "embed-v1").unwrap();
+        assert!(m.queue_p50.is_none() && m.lat_p50.is_none());
+    }
+
+    #[test]
+    fn triton_stats_clamp_counter_resets() {
+        let url = "http://h:8105/metrics";
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(2);
+        let mut state = TritonState::new();
+        triton_stats(url, &text(220, 200, 4000, 90000), &mut state, t0);
+        // Server restart drops every counter: no negative rates.
+        let models = triton_stats(url, &text(10, 5, 100, 2000), &mut state, t1);
+        let m = models.iter().find(|m| m.model == "embed-v1").unwrap();
+        assert_eq!(m.gen_tps.unwrap(), 0.0);
+        assert!(m.queue_p50.is_none() && m.lat_p50.is_none());
     }
 }
 
