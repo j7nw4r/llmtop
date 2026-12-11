@@ -1,0 +1,248 @@
+//! TUI rendering.
+
+use std::collections::{HashMap, VecDeque};
+
+use ratatui::{
+    layout::{Constraint, Direction, Layout, Rect},
+    style::{Color, Style, Stylize},
+    text::{Line, Span},
+    widgets::{Block, Borders, Paragraph},
+    Frame,
+};
+
+use crate::metrics::Snapshot;
+
+const SPARK: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+pub struct UiState {
+    /// Rolling tok/s history per model key (endpoint|model).
+    pub tps_history: HashMap<String, VecDeque<f64>>,
+    pub history_len: usize,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            tps_history: HashMap::new(),
+            history_len: 90,
+        }
+    }
+}
+
+pub fn draw(f: &mut Frame, snap: &Snapshot, state: &mut UiState) {
+    let gpu_h = (snap.gpus.len() as u16 + 2).clamp(3, f.area().height / 2);
+    let outer = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(gpu_h), // GPUs
+            Constraint::Min(5),        // models
+            Constraint::Length(1),     // status/errors
+        ])
+        .split(f.area());
+
+    draw_gpus(f, outer[0], snap);
+    draw_models(f, outer[1], snap, state);
+    draw_status(f, outer[2], snap);
+}
+
+fn heat(pct: f64) -> Color {
+    if pct > 90.0 {
+        Color::Red
+    } else if pct > 60.0 {
+        Color::Yellow
+    } else {
+        Color::Green
+    }
+}
+
+fn draw_gpus(f: &mut Frame, area: Rect, snap: &Snapshot) {
+    let block = Block::new()
+        .title(" GPUs ")
+        .borders(Borders::ALL)
+        .border_style(Style::new().dim());
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    if snap.gpus.is_empty() {
+        f.render_widget(
+            Paragraph::new("no GPU metrics (DCGM exporter unreachable?)").dim(),
+            inner,
+        );
+        return;
+    }
+
+    // One row per GPU: name | util bar | mem-copy bar | VRAM | temp | power
+    // Fixed text overhead per row ≈ 63 cols; split the remainder across 3 bars.
+    let bar_w = ((inner.width as usize).saturating_sub(66) / 3).clamp(6, 32);
+    let mut lines: Vec<Line> = Vec::new();
+    for g in &snap.gpus {
+        let vram = if g.fb_total_mib > 0.0 {
+            g.fb_used_mib / g.fb_total_mib * 100.0
+        } else {
+            0.0
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("GPU{} ", g.index),
+                Style::new().bold().fg(Color::Cyan),
+            ),
+            Span::styled("util ", Style::new().dim()),
+            bar(g.util_pct, bar_w, heat(g.util_pct)),
+            Span::styled(format!(" {:>3.0}%  copy ", g.util_pct), Style::new().dim()),
+            bar(g.mem_copy_pct, bar_w, heat(g.mem_copy_pct)),
+            Span::styled(format!(" {:>3.0}%  ", g.mem_copy_pct), Style::new().dim()),
+            Span::styled("vram ", Style::new().dim()),
+            bar(vram, bar_w, heat(vram)),
+            Span::styled(
+                format!(
+                    " {:>3.0}%  {:.1}/{:.1} GiB  ",
+                    vram,
+                    g.fb_used_mib / 1024.0,
+                    g.fb_total_mib / 1024.0
+                ),
+                Style::new().dim(),
+            ),
+            Span::styled(format!("{:.0}°C", g.temp_c), heat(g.temp_c * 10.0)),
+            Span::styled(format!("  {:.0}W", g.power_w), Style::new().dim()),
+        ]));
+    }
+    let p = Paragraph::new(lines);
+    f.render_widget(p, inner);
+}
+
+fn bar(pct: f64, width: usize, color: Color) -> Span<'static> {
+    let pct = pct.clamp(0.0, 100.0);
+    let filled = (pct / 100.0 * width as f64).round() as usize;
+    let mut s = String::with_capacity(width * 3);
+    s.push_str(&"█".repeat(filled));
+    s.push_str(&"░".repeat(width - filled));
+    Span::styled(s, Style::new().fg(color))
+}
+
+fn draw_models(f: &mut Frame, area: Rect, snap: &Snapshot, state: &mut UiState) {
+    let block = Block::new()
+        .title(" Models ")
+        .borders(Borders::ALL)
+        .border_style(Style::new().dim());
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    if snap.models.is_empty() {
+        f.render_widget(Paragraph::new("no vLLM endpoints reachable").dim(), inner);
+        return;
+    }
+
+    let mut lines = Vec::new();
+    lines.push(Line::from(vec![Span::styled(
+        format!(
+            "{:<28} {:<8} {:>5} {:>5} {:>7} {:>9}  {}",
+            "MODEL", "ENDPOINT", "RUN", "WAIT", "KV%", "TOK/S", "HISTORY"
+        ),
+        Style::new().bold().dim(),
+    )]));
+
+    for m in &snap.models {
+        let key = format!("{}|{}", m.endpoint, m.model);
+        let hist = state.tps_history.entry(key).or_default();
+        if let Some(tps) = m.tokens_per_sec {
+            hist.push_back(tps);
+            while hist.len() > state.history_len {
+                hist.pop_front();
+            }
+        }
+
+        let kv_pct = m.kv_cache_perc * 100.0;
+        let spark = hist
+            .iter()
+            .map(|&v| {
+                let i = (v / 100.0 * (SPARK.len() - 1) as f64).clamp(0.0, 7.0) as usize;
+                SPARK[i]
+            })
+            .collect::<String>();
+
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{:<28}", truncate(&m.model, 28)),
+                Style::new().fg(Color::Cyan).bold(),
+            ),
+            Span::styled(
+                format!("{:<8} ", short_port(&m.endpoint)),
+                Style::new().dim(),
+            ),
+            Span::styled(
+                format!("{:>5} ", m.running as u64),
+                Style::new().fg(if m.running > 0.0 {
+                    Color::Green
+                } else {
+                    Color::DarkGray
+                }),
+            ),
+            Span::styled(
+                format!("{:>5} ", m.waiting as u64),
+                Style::new().fg(if m.waiting > 0.0 {
+                    Color::Yellow
+                } else {
+                    Color::DarkGray
+                }),
+            ),
+            Span::styled(format!("{:>6.0}% ", kv_pct), heat(kv_pct)),
+            Span::styled(
+                format!(
+                    "{:>9}  ",
+                    m.tokens_per_sec
+                        .map(|v| format!("{v:.1}"))
+                        .unwrap_or("-".into())
+                ),
+                Style::new().fg(Color::Magenta),
+            ),
+            Span::styled(spark, Style::new().fg(Color::Magenta).dim()),
+        ]));
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_status(f: &mut Frame, area: Rect, snap: &Snapshot) {
+    let status_span = if snap.errors.is_empty() {
+        Span::styled("", Style::new())
+    } else {
+        // Connection-refused is normal for endpoints whose model isn't running.
+        let all_soft = snap
+            .errors
+            .iter()
+            .all(|e| e.contains("error sending request"));
+        let style = if all_soft {
+            Style::new().dim()
+        } else {
+            Style::new().fg(Color::Red)
+        };
+        Span::styled(
+            format!(
+                "{}: {}",
+                if all_soft { "down" } else { "errors" },
+                snap.errors.join(" | ")
+            ),
+            style,
+        )
+    };
+    let text = Line::from(vec![
+        Span::styled(" q quit ", Style::new().fg(Color::Black).bg(Color::Gray)),
+        Span::styled(" ", Style::new()),
+        status_span,
+    ]);
+    f.render_widget(Paragraph::new(text), area);
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let cut: String = s.chars().take(max.saturating_sub(1)).collect();
+        format!("{cut}…")
+    }
+}
+
+fn short_port(url: &str) -> String {
+    let rest = url.split("://").nth(1).unwrap_or("");
+    let hostport = rest.split('/').next().unwrap_or("");
+    hostport.split(':').nth(1).unwrap_or(hostport).to_string()
+}
