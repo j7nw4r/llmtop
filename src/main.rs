@@ -1,3 +1,4 @@
+mod config;
 mod metrics;
 mod nginx;
 mod ui;
@@ -16,33 +17,28 @@ use crossterm::{
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 
-const DEFAULT_DCGM: &str = "http://127.0.0.1:9400/metrics";
-const DEFAULT_VLLM: &str = "http://127.0.0.1:8104/metrics,http://127.0.0.1:8107/metrics";
-const DEFAULT_TRITON: &str = "http://127.0.0.1:8105/metrics,http://127.0.0.1:8106/metrics";
-const DEFAULT_INTERVAL_MS: u64 = 500;
-
 #[derive(Parser, Debug)]
 #[command(name = "llmtop", about = "htop-style monitor for local LLM inference")]
 struct Cli {
     /// DCGM exporter metrics URL
-    #[arg(long, value_name = "URL", default_value = DEFAULT_DCGM)]
-    dcgm: String,
+    #[arg(long, value_name = "URL")]
+    dcgm: Option<String>,
 
     /// vLLM metrics URLs, comma-separated
-    #[arg(long, value_name = "URLS", default_value = DEFAULT_VLLM)]
-    vllm: String,
+    #[arg(long, value_name = "URLS")]
+    vllm: Option<String>,
 
     /// Triton metrics URLs, comma-separated
-    #[arg(long, value_name = "URLS", default_value = DEFAULT_TRITON)]
-    triton: String,
+    #[arg(long, value_name = "URLS")]
+    triton: Option<String>,
 
     /// nginx access log for per-client attribution
     #[arg(long, value_name = "PATH")]
     nginx: Option<String>,
 
     /// Poll interval in milliseconds
-    #[arg(long, value_name = "MS", default_value_t = DEFAULT_INTERVAL_MS)]
-    interval: u64,
+    #[arg(long, value_name = "MS")]
+    interval: Option<u64>,
 
     /// Poll once, dump the snapshot, and exit
     #[arg(long)]
@@ -86,11 +82,36 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
-    let dcgm = cli.dcgm;
-    let vllm: Vec<String> = cli.vllm.split(',').map(str::to_string).collect();
-    let triton: Vec<String> = cli.triton.split(',').map(str::to_string).collect();
-    let nginx = cli.nginx;
-    let interval_ms = cli.interval;
+    // Precedence: CLI flags > config file > built-in defaults.
+    let cli_args = config::CliArgs {
+        dcgm: cli.dcgm,
+        vllm: cli.vllm,
+        triton: cli.triton,
+        nginx: cli.nginx,
+        interval_ms: cli.interval,
+    };
+    let file = match config::config_path() {
+        Some(path) => match config::load(&path) {
+            Ok(loaded) => {
+                for w in &loaded.warnings {
+                    eprintln!("llmtop: warning: {w}");
+                }
+                Some(loaded.file)
+            }
+            Err(e) => {
+                eprintln!("llmtop: {e}");
+                std::process::exit(1);
+            }
+        },
+        None => None,
+    };
+    let settings = config::resolve(&cli_args, file.as_ref());
+
+    let dcgm = settings.dcgm;
+    let vllm: Vec<String> = settings.vllm.split(',').map(str::to_string).collect();
+    let triton: Vec<String> = settings.triton.split(',').map(str::to_string).collect();
+    let nginx = settings.nginx;
+    let interval_ms = settings.interval_ms;
     let once = cli.once;
     let watch = cli.watch;
 
@@ -264,12 +285,12 @@ mod cli_tests {
     }
 
     #[test]
-    fn defaults_match_the_old_hand_rolled_parser() {
+    fn flags_are_none_when_not_passed() {
         let cli = parse(&["llmtop"]);
-        assert_eq!(cli.dcgm, DEFAULT_DCGM);
-        assert_eq!(cli.vllm, DEFAULT_VLLM);
-        assert_eq!(cli.triton, DEFAULT_TRITON);
-        assert_eq!(cli.interval, DEFAULT_INTERVAL_MS);
+        assert_eq!(cli.dcgm, None);
+        assert_eq!(cli.vllm, None);
+        assert_eq!(cli.triton, None);
+        assert_eq!(cli.interval, None);
         assert_eq!(cli.nginx, None);
         assert!(!cli.once);
         assert!(!cli.watch);
@@ -293,11 +314,14 @@ mod cli_tests {
             "--once",
             "--watch",
         ]);
-        assert_eq!(cli.dcgm, "http://h1:9400/metrics");
-        assert_eq!(cli.vllm, "http://h1:8104/metrics,http://h2:8107/metrics");
-        assert_eq!(cli.triton, "http://h1:8105/metrics");
+        assert_eq!(cli.dcgm.as_deref(), Some("http://h1:9400/metrics"));
+        assert_eq!(
+            cli.vllm.as_deref(),
+            Some("http://h1:8104/metrics,http://h2:8107/metrics")
+        );
+        assert_eq!(cli.triton.as_deref(), Some("http://h1:8105/metrics"));
         assert_eq!(cli.nginx.as_deref(), Some("/var/log/nginx/access.log"));
-        assert_eq!(cli.interval, 200);
+        assert_eq!(cli.interval, Some(200));
         assert!(cli.once);
         assert!(cli.watch);
     }
