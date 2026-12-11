@@ -152,13 +152,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     let watch = cli.watch;
 
     if watch {
-        // Alert mode: poll without a UI, print alerts, notify, and exit
-        // non-zero on the first triggered condition. Intended for systemd
-        // user services.
+        // Alert mode: poll without a UI, log fired alert events, send
+        // per-rule desktop notifications, and exit non-zero when a
+        // crit-severity alert fires. Warn and info alerts log only. The
+        // engine fires once per transition, so a condition that holds
+        // does not spam at poll rate. Intended for systemd user services.
         let client = reqwest::blocking::Client::new();
         let mut tok_state = metrics::RateState::new();
         let mut hist_state = metrics::HistWindow::new();
         let mut triton_state = metrics::TritonState::new();
+        let mut alert_state = alerts::AlertState::default();
         loop {
             let snap = metrics::poll_once(
                 &client,
@@ -169,12 +172,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                 &mut hist_state,
                 &mut triton_state,
             );
-            let alerts = metrics::watch_alerts(&snap.models, &snap.errors, metrics::KV_ALERT_PCT);
-            if !alerts.is_empty() {
-                for a in &alerts {
-                    println!("ALERT: {a}");
+            let events = alerts::evaluate(&active_rules, &snap, &mut alert_state, now_unix());
+            for event in &events {
+                if event.transition == alerts::Transition::Fired {
+                    println!("ALERT: {}", event.message);
                 }
-                notify(&alerts.join(" | "));
+            }
+            if alerts::watch_exit(&active_rules, &events, &mut notify) {
                 std::process::exit(1);
             }
             std::thread::sleep(Duration::from_millis(interval_ms));

@@ -7,14 +7,10 @@
 //! and all time comes from the caller's `now` parameter. It does no I/O
 //! and reads no clock.
 //!
-//! Staged rollout (epic #33): the rule config schema, the
-//! `--print-metrics` catalog, and the TUI surfacing are wired in, and the
-//! watch-mode migration lands in a follow-up issue. The shared [`History`]
-//! ring buffer is already used by the TUI sparklines.
-
-// The notify flag gains its production caller in the watch-mode migration
-// issue; allow unused parts for now.
-#![allow(dead_code)]
+//! Consumers (epic #33): the TUI poller surfaces events as row markers
+//! and an alert strip; `--watch` maps severity to the exit code and sends
+//! per-rule desktop notifications. The shared [`History`] ring buffer is
+//! used by the TUI sparklines.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -79,11 +75,11 @@ pub struct AlertRule {
     pub severity: Severity,
     /// Optional message template. When set, it replaces the default
     /// message on fired events; cleared events keep the default message.
-    /// The template can interpolate `{model}`, `{endpoint}`, and
-    /// `{value}` on model series.
+    /// The template can interpolate `{model}` and `{value}` on model
+    /// series, and `{endpoint}` on model and endpoint series.
     pub message: Option<String>,
     /// Send a desktop notification when this rule fires. Watch mode acts
-    /// on this flag in a follow-up epic issue.
+    /// on this flag: it notifies per fired rule, never once per poll.
     pub notify: bool,
     /// Glob (`*` and `?` wildcards) that scopes the rule to models whose
     /// name matches, for per-model rules. `None` applies the rule to
@@ -301,6 +297,35 @@ pub fn default_rules() -> Vec<AlertRule> {
     ]
 }
 
+/// Apply watch-mode actions to one poll's engine events. Send a desktop
+/// notification for each fired event whose rule sets the `notify` flag,
+/// passing the rule's (already interpolated) message. Returns true when
+/// the process should exit: a crit-severity event fired. Warn and info
+/// events only log; the caller prints them.
+pub fn watch_exit(
+    rules: &[AlertRule],
+    events: &[AlertEvent],
+    notify: &mut dyn FnMut(&str),
+) -> bool {
+    let mut exit = false;
+    for event in events {
+        if event.transition != Transition::Fired {
+            continue;
+        }
+        if event.severity == Severity::Crit {
+            exit = true;
+        }
+        let rule_notifies = rules
+            .iter()
+            .find(|r| r.id == event.rule_id)
+            .is_some_and(|r| r.notify);
+        if rule_notifies {
+            notify(&event.message);
+        }
+    }
+    exit
+}
+
 /// The direction a rule moved on one series.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transition {
@@ -351,14 +376,6 @@ impl History {
             self.samples.pop_front();
         }
         self.samples.push_back(v);
-    }
-
-    pub fn len(&self) -> usize {
-        self.samples.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.samples.is_empty()
     }
 
     /// The recent samples, oldest first.
@@ -574,12 +591,16 @@ fn cleared_message(rule: &AlertRule, key: &str) -> String {
 
 /// Replace the `{model}`, `{endpoint}`, and `{value}` placeholders in a
 /// message template. `{model}` and `{endpoint}` fill from a model series
-/// key ("endpoint|model"); on other series they stay as written. `{value}`
-/// fills with the current metric value, or "-" when the metric is absent.
-/// Placeholders that are not in this list stay as written.
+/// key ("endpoint|model"); `{endpoint}` also fills from an endpoint
+/// series key, which is the endpoint URL itself. On other series the
+/// placeholders stay as written. `{value}` fills with the current metric
+/// value, or "-" when the metric is absent. Placeholders that are not in
+/// this list stay as written.
 fn interpolate(template: &str, key: &str, value: Option<f64>) -> String {
     let (endpoint, model) = match key.split_once('|') {
         Some((e, m)) => (Some(e), Some(m)),
+        // An endpoint series key is the endpoint URL itself.
+        None if key.contains("://") => (Some(key), None),
         None => (None, None),
     };
     let val = value
@@ -1371,11 +1392,11 @@ mod tests {
     #[test]
     fn history_keeps_only_the_newest_samples() {
         let mut h = History::new(3);
-        assert!(h.is_empty());
+        let vals: Vec<f64> = h.iter().copied().collect();
+        assert!(vals.is_empty());
         for v in [1.0, 2.0, 3.0, 4.0, 5.0] {
             h.push(v);
         }
-        assert_eq!(h.len(), 3);
         let vals: Vec<f64> = h.iter().copied().collect();
         assert_eq!(vals, vec![3.0, 4.0, 5.0]);
     }
@@ -1396,5 +1417,151 @@ mod tests {
         assert_eq!(vals, vec![0.95, 0.95]);
         assert!(st.firing);
         assert_eq!(st.last_fire, Some(0));
+    }
+
+    // Watch-mode migration tests: severity to exit codes, per-rule
+    // notifications, and cooldown-guarded notifications across polls.
+
+    #[test]
+    fn watch_exit_triggers_only_on_crit_events() {
+        let rules = default_rules();
+        let mut state = AlertState::default();
+        let drop_notify = &mut |_msg: &str| {};
+        // A warn event (KV cache high) must not trigger an exit.
+        let events = evaluate(&rules, &kv_snap(0.95), &mut state, 0);
+        assert!(!events.is_empty());
+        assert!(events.iter().all(|e| e.severity == Severity::Warn));
+        assert!(!watch_exit(&rules, &events, drop_notify));
+        // A crit event (endpoint down) must trigger an exit.
+        let down = Snapshot {
+            errors: vec!["vLLM http://down:8107/metrics: refused".to_string()],
+            ..Default::default()
+        };
+        let events = evaluate(&rules, &down, &mut state, 1);
+        assert!(
+            events.iter().any(|e| e.severity == Severity::Crit),
+            "endpoint-down must be crit: {events:?}"
+        );
+        assert!(watch_exit(&rules, &events, drop_notify));
+        // A cleared event alone never triggers an exit.
+        let up = Snapshot {
+            models: vec![ModelStats {
+                endpoint: "http://down:8107/metrics".to_string(),
+                model: "m1".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let events = evaluate(&rules, &up, &mut state, 2);
+        assert!(
+            events.iter().any(|e| e.transition == Transition::Cleared),
+            "recovery must clear: {events:?}"
+        );
+        assert!(!watch_exit(&rules, &events, drop_notify));
+    }
+
+    #[test]
+    fn notify_sends_once_per_fired_rule_with_the_notify_flag() {
+        let mut loud = rule(Condition::Above);
+        loud.notify = true;
+        loud.message = Some("KV hot on {model}".to_string());
+        let mut quiet = rule(Condition::Above);
+        quiet.id = "r2".to_string();
+        quiet.notify = false;
+        let rules = vec![loud.clone(), quiet.clone()];
+        let mut state = AlertState::default();
+        let events = evaluate(&rules, &kv_snap(0.95), &mut state, 0);
+        assert_eq!(events.len(), 2);
+        let mut sent: Vec<String> = Vec::new();
+        watch_exit(&rules, &events, &mut |m| sent.push(m.to_string()));
+        // Only the notify rule notifies, and it sends the rule message.
+        assert_eq!(sent, vec!["KV hot on m1".to_string()]);
+    }
+
+    #[test]
+    fn cooldown_prevents_repeated_notifications_across_polls() {
+        let mut r = rule_with(Condition::Above, 0, 60);
+        r.notify = true;
+        let rules = vec![r];
+        let mut state = AlertState::default();
+        let mut notified = 0;
+        // The condition holds on every poll. Without the engine, watch
+        // mode would notify at poll rate; it must notify once.
+        for now in 0..200 {
+            let events = evaluate(&rules, &kv_snap(0.95), &mut state, now);
+            watch_exit(&rules, &events, &mut |_m| {
+                notified += 1;
+            });
+        }
+        assert_eq!(notified, 1, "one fire, one notification");
+    }
+
+    #[test]
+    fn default_rules_replace_the_hardcoded_watch_alerts_on_the_same_snapshot() {
+        // The snapshot the old watch_alerts() inspected: KV cache above
+        // 90%, a non-zero preemption counter, and a vLLM endpoint error.
+        // The engine must produce one fired event per condition, with
+        // the rule message templates filled.
+        let snap = Snapshot {
+            models: vec![ModelStats {
+                endpoint: "http://h:8104/metrics".to_string(),
+                model: "m1".to_string(),
+                kv_cache_perc: 0.95,
+                preemptions: Some(3.0),
+                ..Default::default()
+            }],
+            errors: vec!["vLLM http://down:8107/metrics: refused".to_string()],
+            ..Default::default()
+        };
+        let mut state = AlertState::default();
+        let events = evaluate(&default_rules(), &snap, &mut state, 0);
+        let fired: Vec<&AlertEvent> = events
+            .iter()
+            .filter(|e| e.transition == Transition::Fired)
+            .collect();
+        assert_eq!(fired.len(), 3, "one event per built-in: {events:?}");
+        let kv = fired
+            .iter()
+            .find(|e| e.rule_id == "default-kv-cache-high")
+            .expect("kv rule must fire");
+        assert!(
+            kv.message.contains("m1") && kv.message.contains("http://h:8104/metrics"),
+            "kv message must fill: {}",
+            kv.message
+        );
+        let pre = fired
+            .iter()
+            .find(|e| e.rule_id == "default-preemptions")
+            .expect("preemption rule must fire");
+        assert!(
+            pre.message.contains('3'),
+            "preemption message must carry the counter: {}",
+            pre.message
+        );
+        let down = fired
+            .iter()
+            .find(|e| e.rule_id == "default-endpoint-down")
+            .expect("endpoint rule must fire");
+        assert!(
+            down.message.contains("http://down:8107/metrics"),
+            "endpoint message must carry the url: {}",
+            down.message
+        );
+        // The same snapshot healthy: no events at all.
+        let healthy = Snapshot {
+            models: vec![ModelStats {
+                endpoint: "http://h:8104/metrics".to_string(),
+                model: "m1".to_string(),
+                kv_cache_perc: 0.5,
+                preemptions: Some(0.0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut state = AlertState::default();
+        assert!(
+            evaluate(&default_rules(), &healthy, &mut state, 0).is_empty(),
+            "healthy snapshot must be quiet"
+        );
     }
 }
