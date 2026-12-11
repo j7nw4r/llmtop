@@ -34,6 +34,10 @@ pub struct ModelStats {
     pub running: f64,
     pub waiting: f64,
     pub kv_cache_perc: f64, // 0.0..=1.0
+    /// Cumulative preemption counter (`vllm:num_preemptions_total`, falling
+    /// back to `vllm:num_preemptions`); None when the server exports no
+    /// preemption metric.
+    pub preemptions: Option<f64>,
     /// Prompt (prefill) token rate, tokens/s; None until two counter
     /// samples differ or the counter is absent.
     pub prompt_tps: Option<f64>,
@@ -360,6 +364,7 @@ pub fn fetch_vllm(
         m.running = q("vllm:num_requests_running").unwrap_or(0.0);
         m.waiting = q("vllm:num_requests_waiting").unwrap_or(0.0);
         m.kv_cache_perc = q("vllm:gpu_cache_usage_perc").unwrap_or(0.0);
+        m.preemptions = preemption_count(&rows, &m.model);
         m.prefix_hit_rate = prefix_cache_hit_rate(&m.model, &rows);
         let key = format!("{}|{}", url, m.model);
         (m.queue_p50, m.queue_p99) = rolling_percentiles(
@@ -601,6 +606,53 @@ pub fn prefix_cache_hit_rate(
     } else {
         None
     }
+}
+
+/// KV-cache usage percent above which watch mode raises an alert.
+pub const KV_ALERT_PCT: f64 = 90.0;
+
+/// Cumulative preemption counter for one model. Prefers the `_total`
+/// counter name and falls back to the bare name; None when neither is
+/// exported for the model.
+fn preemption_count(rows: &[(String, HashMap<String, String>, f64)], model: &str) -> Option<f64> {
+    let q = |name: &str| -> Option<f64> {
+        rows.iter()
+            .find(|(n, l, _)| n == name && l.get("model_name").map(String::as_str) == Some(model))
+            .map(|(_, _, v)| *v)
+    };
+    q("vllm:num_preemptions_total").or_else(|| q("vllm:num_preemptions"))
+}
+
+/// Evaluate a snapshot for watch-mode alerts: KV-cache usage above the
+/// threshold, a preemption counter above zero, and vLLM endpoint errors
+/// (the endpoint went away). DCGM and Triton failures are ignored. Returns
+/// one message per triggered condition; empty when everything is healthy.
+pub fn watch_alerts(models: &[ModelStats], errors: &[String], kv_alert_pct: f64) -> Vec<String> {
+    let mut alerts = Vec::new();
+    for m in models {
+        let pct = m.kv_cache_perc * 100.0;
+        if pct > kv_alert_pct {
+            alerts.push(format!(
+                "KV cache {:.1}% > {:.0}% on {} ({})",
+                pct, kv_alert_pct, m.model, m.endpoint
+            ));
+        }
+        if let Some(n) = m.preemptions {
+            if n > 0.0 {
+                alerts.push(format!(
+                    "preemptions on {} ({}): {:.0} total",
+                    m.model, m.endpoint, n
+                ));
+            }
+        }
+    }
+    alerts.extend(
+        errors
+            .iter()
+            .filter(|e| e.starts_with("vLLM "))
+            .map(|e| format!("vLLM endpoint down: {e}")),
+    );
+    alerts
 }
 
 /// Speculative decoding acceptance rate: accepted tokens / drafted tokens.
@@ -1518,5 +1570,92 @@ mod issue10_tests {
         let mut snap = Snapshot::default();
         attach_clients(&mut snap, None, &mut nginx::NginxState::new());
         assert!(snap.clients.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod issue11_tests {
+    use super::*;
+
+    fn model(kv: f64, preemptions: Option<f64>) -> ModelStats {
+        ModelStats {
+            endpoint: "http://h:8104/metrics".to_string(),
+            model: "m1".to_string(),
+            kv_cache_perc: kv,
+            preemptions,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn watch_alerts_empty_when_healthy() {
+        let models = vec![model(0.5, Some(0.0)), model(0.9, None)];
+        assert!(watch_alerts(&models, &[], KV_ALERT_PCT).is_empty());
+    }
+
+    #[test]
+    fn watch_alerts_fires_above_kv_threshold() {
+        let models = vec![model(0.905, None)];
+        let alerts = watch_alerts(&models, &[], KV_ALERT_PCT);
+        assert_eq!(alerts.len(), 1);
+        assert!(alerts[0].contains("m1"));
+    }
+
+    #[test]
+    fn watch_alerts_kv_threshold_is_strictly_greater() {
+        // Exactly at the threshold is healthy; only above it alerts.
+        let models = vec![model(0.9, None)];
+        assert!(watch_alerts(&models, &[], KV_ALERT_PCT).is_empty());
+    }
+
+    #[test]
+    fn watch_alerts_fires_on_preemption() {
+        let models = vec![model(0.1, Some(1.0))];
+        let alerts = watch_alerts(&models, &[], KV_ALERT_PCT);
+        assert_eq!(alerts.len(), 1);
+        assert!(alerts[0].contains("preempt"));
+    }
+
+    #[test]
+    fn watch_alerts_no_preemption_alert_at_zero() {
+        let models = vec![model(0.1, Some(0.0))];
+        assert!(watch_alerts(&models, &[], KV_ALERT_PCT).is_empty());
+    }
+
+    #[test]
+    fn watch_alerts_fires_on_missing_vllm_endpoint() {
+        let errors = vec!["vLLM http://h:8104/metrics: connection refused".to_string()];
+        let alerts = watch_alerts(&[], &errors, KV_ALERT_PCT);
+        assert_eq!(alerts.len(), 1);
+        assert!(alerts[0].contains("8104"));
+    }
+
+    #[test]
+    fn watch_alerts_ignores_non_vllm_errors() {
+        let errors = vec!["DCGM http://h:9400/metrics: connection refused".to_string()];
+        assert!(watch_alerts(&[], &errors, KV_ALERT_PCT).is_empty());
+    }
+
+    #[test]
+    fn preemption_count_prefers_total_suffix() {
+        let rows = parse_prom(
+            "\
+vllm:num_preemptions_total{model_name=\"m1\"} 7
+vllm:num_preemptions{model_name=\"m1\"} 999
+",
+        );
+        assert_eq!(preemption_count(&rows, "m1"), Some(7.0));
+    }
+
+    #[test]
+    fn preemption_count_falls_back_to_bare_name() {
+        let rows = parse_prom("vllm:num_preemptions{model_name=\"m1\"} 3\n");
+        assert_eq!(preemption_count(&rows, "m1"), Some(3.0));
+    }
+
+    #[test]
+    fn preemption_count_none_when_absent_or_other_model() {
+        let rows = parse_prom("vllm:num_preemptions_total{model_name=\"m2\"} 5\n");
+        assert_eq!(preemption_count(&rows, "m1"), None);
     }
 }
