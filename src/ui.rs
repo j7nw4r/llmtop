@@ -202,34 +202,42 @@ fn draw_models(f: &mut Frame, area: Rect, snap: &Snapshot, state: &mut UiState) 
 }
 
 fn draw_status(f: &mut Frame, area: Rect, snap: &Snapshot) {
-    let status_span = if snap.errors.is_empty() {
-        Span::styled("", Style::new())
-    } else {
-        // Connection-refused is normal for endpoints whose model isn't running.
-        let all_soft = snap
-            .errors
-            .iter()
-            .all(|e| e.contains("error sending request"));
-        let style = if all_soft {
-            Style::new().dim()
-        } else {
-            Style::new().fg(Color::Red)
-        };
-        Span::styled(
-            format!(
-                "{}: {}",
-                if all_soft { "down" } else { "errors" },
-                snap.errors.join(" | ")
-            ),
-            style,
-        )
-    };
-    let text = Line::from(vec![
+    // Connection-refused is normal for endpoints whose model isn't running;
+    // show those compactly as "port N idle" instead of the full error text.
+    let is_soft = |e: &String| e.contains("error sending request");
+    let soft: Vec<String> = snap
+        .errors
+        .iter()
+        .filter(|e| is_soft(e))
+        .map(|e| match url_hostport(e) {
+            Some(hp) => {
+                let port = hp.rsplit(':').next().unwrap_or(&hp);
+                format!("port {port} idle")
+            }
+            None => e.clone(),
+        })
+        .collect();
+    let hard: Vec<String> = snap
+        .errors
+        .iter()
+        .filter(|e| !is_soft(e))
+        .cloned()
+        .collect();
+
+    let mut spans = vec![
         Span::styled(" q quit ", Style::new().fg(Color::Black).bg(Color::Gray)),
         Span::styled(" ", Style::new()),
-        status_span,
-    ]);
-    f.render_widget(Paragraph::new(text), area);
+    ];
+    if !hard.is_empty() {
+        spans.push(Span::styled(
+            format!("errors: {}", hard.join(" | ")),
+            Style::new().fg(Color::Red),
+        ));
+    }
+    if !soft.is_empty() {
+        spans.push(Span::styled(soft.join(", "), Style::new().dim()));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -245,4 +253,12 @@ fn short_port(url: &str) -> String {
     let rest = url.split("://").nth(1).unwrap_or("");
     let hostport = rest.split('/').next().unwrap_or("");
     hostport.split(':').nth(1).unwrap_or(hostport).to_string()
+}
+
+/// Extract "host:port" from an error string like "vLLM http://127.0.0.1:8107/metrics: ...".
+fn url_hostport(err: &str) -> Option<String> {
+    let start = err.find("://")? + 3;
+    let rest = &err[start..];
+    let end = rest.find(|c: char| c == '/' || c.is_whitespace())?;
+    Some(rest[..end].to_string())
 }
