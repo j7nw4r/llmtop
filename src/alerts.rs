@@ -7,13 +7,13 @@
 //! and all time comes from the caller's `now` parameter. It does no I/O
 //! and reads no clock.
 //!
-//! Staged rollout (epic #33): rule config parsing, TUI surfacing, and the
-//! watch-mode migration land in follow-up issues, so the rule types are
-//! not wired into the binary yet. The shared [`History`] ring buffer is
-//! already used by the TUI sparklines.
+//! Staged rollout (epic #33): the rule config schema and the
+//! `--print-metrics` catalog are wired in, and TUI surfacing and the
+//! watch-mode migration land in follow-up issues. The shared [`History`]
+//! ring buffer is already used by the TUI sparklines.
 
-// The rule, state, and event types gain their production callers in the
-// follow-up epic issues; allow them to sit unused for now.
+// The rule, state, and event types gain their remaining production
+// callers in the follow-up epic issues; allow unused parts for now.
 #![allow(dead_code)]
 
 use std::{
@@ -60,7 +60,7 @@ impl Condition {
 
 /// One alert rule: a metric name, a condition, and the timing and message
 /// policy around it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AlertRule {
     /// Stable identifier echoed on every event this rule produces.
     pub id: String,
@@ -79,7 +79,226 @@ pub struct AlertRule {
     pub severity: Severity,
     /// Optional message template. When set, it replaces the default
     /// message on fired events; cleared events keep the default message.
+    /// The template can interpolate `{model}`, `{endpoint}`, and
+    /// `{value}` on model series.
     pub message: Option<String>,
+    /// Send a desktop notification when this rule fires. Watch mode acts
+    /// on this flag in a follow-up epic issue.
+    pub notify: bool,
+    /// Glob (`*` and `?` wildcards) that scopes the rule to models whose
+    /// name matches, for per-model rules. `None` applies the rule to
+    /// every model series. A rule with a glob never matches GPU series.
+    pub model_glob: Option<String>,
+}
+
+/// Which snapshot rows a metric addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricScope {
+    /// One series per model row, keyed "endpoint|model".
+    Model,
+    /// One series per GPU row, keyed "gpu<index>".
+    Gpu,
+    /// One series per inference endpoint, keyed by endpoint URL.
+    Endpoint,
+}
+
+impl MetricScope {
+    /// Lowercase scope name for the `--print-metrics` listing.
+    pub fn name(self) -> &'static str {
+        match self {
+            MetricScope::Model => "model",
+            MetricScope::Gpu => "gpu",
+            MetricScope::Endpoint => "endpoint",
+        }
+    }
+}
+
+/// One addressable metric: its rule name, the rows it addresses, and a
+/// short description.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetricInfo {
+    pub name: &'static str,
+    pub scope: MetricScope,
+    pub description: &'static str,
+}
+
+/// The canonical list of metric names a rule can address. Config
+/// validation and `llmtop --print-metrics` both read this list, so the
+/// two never drift apart.
+pub fn metric_catalog() -> &'static [MetricInfo] {
+    use MetricScope::{Endpoint, Gpu, Model};
+    &[
+        MetricInfo {
+            name: "running",
+            scope: Model,
+            description: "Running requests",
+        },
+        MetricInfo {
+            name: "waiting",
+            scope: Model,
+            description: "Waiting requests",
+        },
+        MetricInfo {
+            name: "kv_cache_perc",
+            scope: Model,
+            description: "KV cache usage, 0.0-1.0",
+        },
+        MetricInfo {
+            name: "preemptions",
+            scope: Model,
+            description: "Cumulative preemption counter",
+        },
+        MetricInfo {
+            name: "prompt_tps",
+            scope: Model,
+            description: "Prompt (prefill) tokens per second",
+        },
+        MetricInfo {
+            name: "gen_tps",
+            scope: Model,
+            description: "Generation (decode) tokens per second",
+        },
+        MetricInfo {
+            name: "prefix_hit_rate",
+            scope: Model,
+            description: "Prefix cache hit rate, 0.0-1.0",
+        },
+        MetricInfo {
+            name: "queue_p50",
+            scope: Model,
+            description: "Request queue time p50, seconds",
+        },
+        MetricInfo {
+            name: "queue_p99",
+            scope: Model,
+            description: "Request queue time p99, seconds",
+        },
+        MetricInfo {
+            name: "lat_p50",
+            scope: Model,
+            description: "End-to-end request latency p50, seconds",
+        },
+        MetricInfo {
+            name: "lat_p99",
+            scope: Model,
+            description: "End-to-end request latency p99, seconds",
+        },
+        MetricInfo {
+            name: "itl_p50",
+            scope: Model,
+            description: "Inter-token latency p50, seconds",
+        },
+        MetricInfo {
+            name: "itl_p99",
+            scope: Model,
+            description: "Inter-token latency p99, seconds",
+        },
+        MetricInfo {
+            name: "tpot_p50",
+            scope: Model,
+            description: "Time per output token p50, seconds",
+        },
+        MetricInfo {
+            name: "tpot_p99",
+            scope: Model,
+            description: "Time per output token p99, seconds",
+        },
+        MetricInfo {
+            name: "spec_accept_rate",
+            scope: Model,
+            description: "Speculative decoding acceptance rate, 0.0-1.0",
+        },
+        MetricInfo {
+            name: "endpoint_up",
+            scope: Endpoint,
+            description: "Endpoint reachability: 1.0 up, 0.0 down",
+        },
+        MetricInfo {
+            name: "util_pct",
+            scope: Gpu,
+            description: "GPU utilization, percent",
+        },
+        MetricInfo {
+            name: "mem_copy_pct",
+            scope: Gpu,
+            description: "GPU memory-copy utilization, percent",
+        },
+        MetricInfo {
+            name: "fb_used_mib",
+            scope: Gpu,
+            description: "GPU framebuffer used, MiB",
+        },
+        MetricInfo {
+            name: "fb_free_mib",
+            scope: Gpu,
+            description: "GPU framebuffer free, MiB",
+        },
+        MetricInfo {
+            name: "fb_total_mib",
+            scope: Gpu,
+            description: "GPU framebuffer total, MiB",
+        },
+        MetricInfo {
+            name: "temp_c",
+            scope: Gpu,
+            description: "GPU temperature, Celsius",
+        },
+        MetricInfo {
+            name: "power_w",
+            scope: Gpu,
+            description: "GPU power draw, watts",
+        },
+    ]
+}
+
+/// True when `name` addresses a snapshot field; see [`metric_catalog`].
+pub fn is_known_metric(name: &str) -> bool {
+    metric_catalog().iter().any(|m| m.name == name)
+}
+
+/// The built-in default rules: the three hardcoded watch alerts (KV
+/// cache above 90%, a non-zero preemption counter, and a vLLM or Triton
+/// endpoint down) expressed as engine rules. `--no-default-alerts`
+/// removes them from the active rule list.
+pub fn default_rules() -> Vec<AlertRule> {
+    vec![
+        AlertRule {
+            id: "default-kv-cache-high".to_string(),
+            metric: "kv_cache_perc".to_string(),
+            condition: Condition::Above,
+            threshold: 0.9,
+            sustain: Duration::ZERO,
+            cooldown: Duration::ZERO,
+            severity: Severity::Warn,
+            message: Some("KV cache above 90% on {model} ({endpoint})".to_string()),
+            notify: true,
+            model_glob: None,
+        },
+        AlertRule {
+            id: "default-preemptions".to_string(),
+            metric: "preemptions".to_string(),
+            condition: Condition::Above,
+            threshold: 0.0,
+            sustain: Duration::ZERO,
+            cooldown: Duration::ZERO,
+            severity: Severity::Warn,
+            message: Some("Preemption counter at {value} on {model}".to_string()),
+            notify: true,
+            model_glob: None,
+        },
+        AlertRule {
+            id: "default-endpoint-down".to_string(),
+            metric: "endpoint_up".to_string(),
+            condition: Condition::Below,
+            threshold: 0.5,
+            sustain: Duration::ZERO,
+            cooldown: Duration::ZERO,
+            severity: Severity::Crit,
+            message: Some("Inference endpoint down: {endpoint}".to_string()),
+            notify: true,
+            model_glob: None,
+        },
+    ]
 }
 
 /// The direction a rule moved on one series.
@@ -183,10 +402,59 @@ pub fn evaluate(
     let mut events = Vec::new();
     for rule in rules {
         for (key, value) in series_for(snap, &rule.metric) {
+            if !applies_to(rule, &key) {
+                continue;
+            }
             eval_series(rule, &key, value, state, now, &mut events);
         }
     }
     events
+}
+
+/// True when a rule applies to one series. A rule with a model glob
+/// applies only to model series whose model name matches the glob; it
+/// never matches GPU or endpoint series.
+fn applies_to(rule: &AlertRule, key: &str) -> bool {
+    match &rule.model_glob {
+        None => true,
+        Some(glob) => match key.split_once('|') {
+            Some((_, model)) => glob_match(glob, model),
+            None => false,
+        },
+    }
+}
+
+/// Match text against a shell-style glob: `*` matches any run of
+/// characters, `?` matches one character, all other characters match
+/// literally.
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0, 0);
+    // Backtracking: on a mismatch after a `*`, retry the `*` against the
+    // next character of the text.
+    let mut star: Option<usize> = None;
+    let mut star_t = 0;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            star_t = ti;
+            pi += 1;
+        } else if let Some(s) = star {
+            star_t += 1;
+            pi = s + 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 /// Advance one rule over one series and append any transition event.
@@ -269,7 +537,7 @@ fn eval_series(
 /// metric, condition, series, and current value.
 fn fired_message(rule: &AlertRule, key: &str, value: Option<f64>) -> String {
     if let Some(template) = &rule.message {
-        return template.clone();
+        return interpolate(template, key, value);
     }
     let val = value
         .map(|v| v.to_string())
@@ -296,6 +564,51 @@ fn fired_message(rule: &AlertRule, key: &str, value: Option<f64>) -> String {
 /// The message for a cleared event.
 fn cleared_message(rule: &AlertRule, key: &str) -> String {
     format!("{} recovered on {}", rule.metric, key)
+}
+
+/// Replace the `{model}`, `{endpoint}`, and `{value}` placeholders in a
+/// message template. `{model}` and `{endpoint}` fill from a model series
+/// key ("endpoint|model"); on other series they stay as written. `{value}`
+/// fills with the current metric value, or "-" when the metric is absent.
+/// Placeholders that are not in this list stay as written.
+fn interpolate(template: &str, key: &str, value: Option<f64>) -> String {
+    let (endpoint, model) = match key.split_once('|') {
+        Some((e, m)) => (Some(e), Some(m)),
+        None => (None, None),
+    };
+    let val = value
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        out.push_str(&rest[..start]);
+        match rest[start + 1..].find('}') {
+            Some(end) => {
+                let ph = &rest[start + 1..start + 1 + end];
+                let filled = match ph {
+                    "model" => model.map(str::to_string),
+                    "endpoint" => endpoint.map(str::to_string),
+                    "value" => Some(val.clone()),
+                    _ => None,
+                };
+                match filled {
+                    Some(v) => out.push_str(&v),
+                    // Unknown placeholders, and {model} or {endpoint} on
+                    // series without a model, stay as written.
+                    None => {
+                        out.push('{');
+                        out.push_str(ph);
+                        out.push('}');
+                    }
+                }
+                rest = &rest[start + end + 2..];
+            }
+            None => break,
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The metric value one model row carries for a metric name, or None when
@@ -338,11 +651,45 @@ fn gpu_metric(g: &GpuStats, metric: &str) -> Option<f64> {
     }
 }
 
+/// The endpoint URL in a scrape-failure error string of the form
+/// "<Kind> <url>: <detail>" for an inference endpoint (vLLM or Triton),
+/// or None for other errors (DCGM is not an inference endpoint).
+fn endpoint_error_url(err: &str) -> Option<String> {
+    let rest = err
+        .strip_prefix("vLLM ")
+        .or_else(|| err.strip_prefix("Triton "))?;
+    let url = rest.split_whitespace().next()?;
+    let url = url.trim_end_matches(':');
+    (!url.is_empty()).then(|| url.to_string())
+}
+
 /// Resolve a metric name to the series it maps to in the snapshot. Model
 /// metrics key series as "endpoint|model"; GPU metrics key them as
-/// "gpu<index>". An unknown metric name maps to no series.
+/// "gpu<index>"; `endpoint_up` keys them by endpoint URL. An unknown
+/// metric name maps to no series.
 fn series_for(snap: &Snapshot, metric: &str) -> Vec<(String, Option<f64>)> {
     let mut out = Vec::new();
+    if metric == "endpoint_up" {
+        // Endpoints whose scrape failed are down (0.0); endpoints that
+        // produced model rows are up (1.0).
+        let down: Vec<String> = snap
+            .errors
+            .iter()
+            .filter_map(|e| endpoint_error_url(e))
+            .collect();
+        let mut seen: Vec<&str> = Vec::new();
+        for m in &snap.models {
+            if seen.contains(&m.endpoint.as_str()) || down.contains(&m.endpoint) {
+                continue;
+            }
+            seen.push(&m.endpoint);
+            out.push((m.endpoint.clone(), Some(1.0)));
+        }
+        for url in down {
+            out.push((url, Some(0.0)));
+        }
+        return out;
+    }
     for m in &snap.models {
         if let Some(v) = model_metric(m, metric) {
             out.push((format!("{}|{}", m.endpoint, m.model), v));
@@ -378,6 +725,8 @@ mod tests {
             cooldown: Duration::from_secs(cooldown),
             severity: Severity::Warn,
             message: None,
+            notify: false,
+            model_glob: None,
         }
     }
 
@@ -677,6 +1026,289 @@ mod tests {
         let mut state = AlertState::default();
         let events = evaluate(&[r], &kv_snap(0.95), &mut state, 0);
         assert_eq!(events[0].message, "KV cache is hot");
+    }
+
+    #[test]
+    fn template_interpolates_model_endpoint_and_value() {
+        let mut r = rule(Condition::Above);
+        r.message =
+            Some("KV cache nearly full on {model} at {endpoint} (value {value})".to_string());
+        let mut state = AlertState::default();
+        let events = evaluate(&[r], &kv_snap(0.95), &mut state, 0);
+        assert_eq!(
+            events[0].message,
+            "KV cache nearly full on m1 at http://h:8104/metrics (value 0.95)"
+        );
+    }
+
+    #[test]
+    fn template_leaves_unknown_and_absent_placeholders_as_written() {
+        let mut r = rule_on("preemptions", Condition::Down);
+        r.message = Some("{model} {nope}".to_string());
+        let mut state = AlertState::default();
+        // The metric is absent: {value} is not in the template, but the
+        // model fills and the unknown placeholder stays literal.
+        let events = evaluate(&[r], &counter_snap(None), &mut state, 0);
+        assert_eq!(events[0].message, "m1 {nope}");
+        // A GPU series has no model or endpoint: both stay literal.
+        let mut g = rule_on("util_pct", Condition::Above);
+        g.message = Some("{model} at {value}".to_string());
+        let snap = Snapshot {
+            gpus: vec![GpuStats {
+                index: 0,
+                util_pct: 95.0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut state = AlertState::default();
+        let events = evaluate(&[g], &snap, &mut state, 0);
+        assert_eq!(events[0].message, "{model} at 95");
+    }
+
+    #[test]
+    fn template_value_is_a_dash_when_the_metric_is_absent() {
+        let mut r = rule_on("preemptions", Condition::Down);
+        r.message = Some("preemptions at {value}".to_string());
+        let mut state = AlertState::default();
+        let events = evaluate(&[r], &counter_snap(None), &mut state, 0);
+        assert_eq!(events[0].message, "preemptions at -");
+    }
+
+    #[test]
+    fn glob_match_covers_star_question_and_literal() {
+        assert!(glob_match("llama*", "llama3-70b"));
+        assert!(!glob_match("llama*", "qlama3"));
+        assert!(glob_match("*4*", "qwen34b"));
+        assert!(glob_match("qwen?4", "qwen34"));
+        assert!(!glob_match("qwen?4", "qwen34b"));
+        assert!(glob_match("exact", "exact"));
+        assert!(!glob_match("exact", "exacts"));
+        assert!(glob_match("*", ""));
+        assert!(glob_match("a*c", "abbbc"));
+        assert!(!glob_match("a*c", "abcb"));
+    }
+
+    #[test]
+    fn model_glob_scopes_the_rule_to_matching_models() {
+        let mut r = rule(Condition::Above);
+        r.model_glob = Some("hot-*".to_string());
+        let snap = Snapshot {
+            models: vec![
+                ModelStats {
+                    endpoint: "http://h1:8104/metrics".to_string(),
+                    model: "cold-1".to_string(),
+                    kv_cache_perc: 0.95,
+                    ..Default::default()
+                },
+                ModelStats {
+                    endpoint: "http://h2:8104/metrics".to_string(),
+                    model: "hot-1".to_string(),
+                    kv_cache_perc: 0.95,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let mut state = AlertState::default();
+        let events = evaluate(&[r], &snap, &mut state, 0);
+        assert_eq!(events.len(), 1);
+        assert!(
+            events[0].message.contains("hot-1"),
+            "only the glob match may fire: {}",
+            events[0].message
+        );
+    }
+
+    #[test]
+    fn model_glob_never_matches_gpu_series() {
+        let mut r = rule_on("util_pct", Condition::Above);
+        r.model_glob = Some("*".to_string());
+        let snap = Snapshot {
+            gpus: vec![GpuStats {
+                index: 0,
+                util_pct: 95.0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut state = AlertState::default();
+        assert!(evaluate(&[r], &snap, &mut state, 0).is_empty());
+    }
+
+    #[test]
+    fn endpoint_up_series_marks_answered_endpoints_up_and_failed_ones_down() {
+        let snap = Snapshot {
+            models: vec![ModelStats {
+                endpoint: "http://up:8104/metrics".to_string(),
+                model: "m1".to_string(),
+                ..Default::default()
+            }],
+            errors: vec!["vLLM http://down:8104/metrics: connection refused".to_string()],
+            ..Default::default()
+        };
+        let mut series = series_for(&snap, "endpoint_up");
+        series.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            series,
+            vec![
+                ("http://down:8104/metrics".to_string(), Some(0.0)),
+                ("http://up:8104/metrics".to_string(), Some(1.0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn endpoint_down_fires_when_an_endpoint_errors_and_clears_on_return() {
+        let mut r = rule_on("endpoint_up", Condition::Below);
+        r.threshold = 0.5;
+        let mut state = AlertState::default();
+        let down = Snapshot {
+            errors: vec!["Triton http://down:8105/metrics: connection refused".to_string()],
+            ..Default::default()
+        };
+        let events = evaluate(std::slice::from_ref(&r), &down, &mut state, 0);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].transition, Transition::Fired);
+        assert_eq!(events[0].severity, Severity::Warn);
+        // The endpoint answers again: the rule recovers.
+        let up = Snapshot {
+            models: vec![ModelStats {
+                endpoint: "http://down:8105/metrics".to_string(),
+                model: "m1".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let events = evaluate(std::slice::from_ref(&r), &up, &mut state, 1);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].transition, Transition::Cleared);
+    }
+
+    #[test]
+    fn dcgm_errors_are_not_inference_endpoints() {
+        assert_eq!(
+            endpoint_error_url("DCGM http://h:9400/metrics: refused"),
+            None
+        );
+        assert_eq!(
+            endpoint_error_url("vLLM http://h:8104/metrics: refused"),
+            Some("http://h:8104/metrics".to_string())
+        );
+    }
+
+    #[test]
+    fn default_rules_cover_the_three_builtin_watch_alerts() {
+        let rules = default_rules();
+        assert_eq!(rules.len(), 3);
+        assert_eq!(rules[0].metric, "kv_cache_perc");
+        assert_eq!(rules[0].condition, Condition::Above);
+        assert_eq!(rules[0].threshold, 0.9);
+        assert_eq!(rules[0].severity, Severity::Warn);
+        assert_eq!(rules[1].metric, "preemptions");
+        assert_eq!(rules[1].condition, Condition::Above);
+        assert_eq!(rules[1].threshold, 0.0);
+        assert_eq!(rules[2].metric, "endpoint_up");
+        assert_eq!(rules[2].condition, Condition::Below);
+        let ids: Vec<&str> = rules.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids.len(), 3);
+        assert!(ids.windows(2).all(|w| w[0] != w[1]), "ids must differ");
+    }
+
+    #[test]
+    fn default_rules_fire_on_the_builtin_conditions() {
+        let snap = Snapshot {
+            models: vec![ModelStats {
+                endpoint: "http://h:8104/metrics".to_string(),
+                model: "m1".to_string(),
+                kv_cache_perc: 0.95,
+                preemptions: Some(5.0),
+                ..Default::default()
+            }],
+            errors: vec!["vLLM http://down:8107/metrics: refused".to_string()],
+            ..Default::default()
+        };
+        let mut state = AlertState::default();
+        let events = evaluate(&default_rules(), &snap, &mut state, 0);
+        assert_eq!(events.len(), 3, "one event per built-in: {events:?}");
+        assert!(events.iter().all(|e| e.transition == Transition::Fired));
+        let kv = events
+            .iter()
+            .find(|e| e.rule_id == "default-kv-cache-high")
+            .unwrap();
+        assert!(
+            kv.message.contains("m1"),
+            "template must fill: {}",
+            kv.message
+        );
+    }
+
+    #[test]
+    fn catalog_names_match_the_metric_lookups() {
+        let m = ModelStats::default();
+        let g = GpuStats::default();
+        let mut model_names = Vec::new();
+        let mut gpu_names = Vec::new();
+        let mut endpoint_names = Vec::new();
+        for info in metric_catalog() {
+            match info.scope {
+                MetricScope::Model => {
+                    assert!(
+                        model_metric(&m, info.name).is_some(),
+                        "catalog model metric '{}' has no lookup",
+                        info.name
+                    );
+                    model_names.push(info.name);
+                }
+                MetricScope::Gpu => {
+                    assert!(
+                        gpu_metric(&g, info.name).is_some(),
+                        "catalog gpu metric '{}' has no lookup",
+                        info.name
+                    );
+                    gpu_names.push(info.name);
+                }
+                MetricScope::Endpoint => endpoint_names.push(info.name),
+            }
+        }
+        // Pin the catalog against drift in either direction.
+        assert_eq!(
+            model_names,
+            vec![
+                "running",
+                "waiting",
+                "kv_cache_perc",
+                "preemptions",
+                "prompt_tps",
+                "gen_tps",
+                "prefix_hit_rate",
+                "queue_p50",
+                "queue_p99",
+                "lat_p50",
+                "lat_p99",
+                "itl_p50",
+                "itl_p99",
+                "tpot_p50",
+                "tpot_p99",
+                "spec_accept_rate",
+            ]
+        );
+        assert_eq!(
+            gpu_names,
+            vec![
+                "util_pct",
+                "mem_copy_pct",
+                "fb_used_mib",
+                "fb_free_mib",
+                "fb_total_mib",
+                "temp_c",
+                "power_w",
+            ]
+        );
+        assert_eq!(endpoint_names, vec!["endpoint_up"]);
+        assert!(is_known_metric("kv_cache_perc"));
+        assert!(is_known_metric("endpoint_up"));
+        assert!(!is_known_metric("kv_cache_percent"));
     }
 
     #[test]

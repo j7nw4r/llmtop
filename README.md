@@ -26,6 +26,8 @@ llmtop --nginx /var/log/nginx/access.log    # per-client attribution
 llmtop --interval 200                   # faster refresh (ms)
 llmtop --once                           # debug: print one snapshot as JSON-ish and exit
 llmtop --watch                          # alert mode: notify and exit non-zero on KV > 90%, preemptions, or a vLLM endpoint down
+llmtop --print-metrics                  # print the metric names an [[alert]] rule can use, and exit
+llmtop --no-default-alerts              # skip the three built-in default alert rules
 ```
 
 Defaults match this workstation: DCGM on `:9400`, vLLM on `:8104` and `:8107`,
@@ -57,6 +59,52 @@ triton = ["http://127.0.0.1:8105/metrics", "http://127.0.0.1:8106/metrics"]
 # Poll interval in milliseconds (default: 500)
 # interval_ms = 500
 ```
+
+### Alert rules
+
+`[[alert]]` tables in the config file define alert rules. Each rule names a metric, a condition, and the timing and message policy around it:
+
+```toml
+[[alert]]
+metric = "kv_cache_perc"     # required; run llmtop --print-metrics for the list
+condition = "above"          # above, below, rising, changed, down (see below)
+threshold = 0.9              # required for above and below
+for_secs = 30                # the condition must hold this long before the rule fires
+cooldown_secs = 120          # suppress re-fires this long after a fire
+severity = "warn"            # info, warn, or crit (default: warn)
+notify = true                # send a desktop notification when the rule fires
+message = "KV cache nearly full on {model}"
+models = "llama*"            # optional glob (* and ?) scoping the rule to model names
+```
+
+Shorthand form: `above` and `below` take the threshold value directly, and `rising`, `changed`, `down` take `true`. This rule is the same as the one above:
+
+```toml
+[[alert]]
+metric = "kv_cache_perc"
+above = 0.9
+for_secs = 30
+severity = "warn"
+notify = true
+message = "KV cache nearly full on {model}"
+```
+
+Conditions:
+
+| Condition | Fires when |
+|---|---|
+| `above` / `below` | the value crosses the threshold |
+| `rising` | a counter increases over the last sample |
+| `changed` | the value differs from the last sample, in any direction |
+| `down` | the metric is absent for the series |
+
+The `message` template can interpolate `{model}`, `{endpoint}`, and `{value}` on model rules; other placeholders stay as written. `models` is a glob that scopes the rule to models whose name matches, for per-model rules.
+
+Metrics address snapshot fields: per-model metrics (like `kv_cache_perc`, `gen_tps`, `queue_p99`, `preemptions`), GPU metrics (`util_pct`, `temp_c`, `power_w`, `fb_used_mib`), and `endpoint_up` (1.0 up, 0.0 down). `llmtop --print-metrics` prints the full list with scopes and descriptions.
+
+Validation runs at startup: an unknown metric or condition is an error naming the rule index and the bad key, and a threshold condition without a threshold is an error.
+
+The three built-in watch alerts (KV cache above 90%, a non-zero preemption counter, and a vLLM or Triton endpoint down) stay as implicit default rules. `--no-default-alerts` removes them and keeps only the rules in the config file.
 
 ## Shell completion
 
