@@ -54,6 +54,9 @@ llmtop completion zsh  > "${fpath[1]}/_llmtop"
 llmtop completion fish > ~/.config/fish/completions/llmtop.fish
 ```
 
+On this workstation it is installed at `~/.zsh/completions/_llmtop` (that
+directory is on `fpath` in `~/.zshrc` before `compinit`).
+
 ## Layout
 
 | File | Purpose |
