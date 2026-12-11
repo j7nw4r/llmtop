@@ -10,6 +10,7 @@
 - **Model swaps**: `llm-switch` serves one model at a time. llmtop watches `~/.config/llm-switch/last`, labels the Models panel with the served model, and flashes the title when it changes.
 - **GPU mapping**: each GPU row is labeled with the model it serves (e.g. `GPU1 -> qwen4-35b-a3b`), joined from the per-profile placement in `~/.config/llm-switch/<model>-gpu` (`0`, `1`, `both`, or `tp2`) and the running vLLM engine rows.
 - **Clients** (`c` key): vLLM doesn't label requests by client, so per-client activity is inferred from the nginx access log in front of the LLM endpoints (`--nginx PATH`): requests per client in the last 60 s, each client's share of the request volume, an estimated tok/s (the share applied to the measured token counters), and seconds since the last request. Only `/v1/...` routes count as LLM traffic.
+- **Cluster mode**: endpoints can live on any hosts (`--vllm http://h1:8104/metrics,http://h2:8107/metrics --dcgm http://h1:9400/metrics`). Every endpoint is fetched concurrently, each row shows its `host:port`, and rows group under a host header when more than one host is in play.
 - **Watch mode** (`--watch`): alert mode for systemd user services. Polls without a UI, prints alerts, sends a `notify-send` notification when available, and exits non-zero when KV-cache usage exceeds 90%, a preemption counter (`vllm:num_preemptions_total`) rises above zero, or a vLLM endpoint goes down.
 
 No instrumentation required: everything comes from metrics endpoints that vLLM, Triton, and DCGM already expose.
@@ -38,7 +39,7 @@ Keys: `q` / `Esc` quit, `d` per-model detail, `c` per-client view.
 
 | File | Purpose |
 |---|---|
-| `src/metrics.rs` | Prometheus text parser + DCGM/vLLM/Triton fetchers, tok/s counter diffing |
+| `src/metrics.rs` | Prometheus text parser + DCGM/vLLM/Triton fetchers (concurrent), tok/s counter diffing |
 | `src/nginx.rs` | nginx access-log parser, per-client aggregation and token estimates |
 | `src/ui.rs` | ratatui rendering (bars, sparklines, colors) |
 | `src/main.rs` | CLI, poller thread, event loop |

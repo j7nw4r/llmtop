@@ -13,7 +13,7 @@ use ratatui::{
     Frame,
 };
 
-use crate::metrics::Snapshot;
+use crate::metrics::{host_of, Snapshot};
 
 const SPARK: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
@@ -233,11 +233,12 @@ fn draw_models(f: &mut Frame, area: Rect, snap: &Snapshot, state: &mut UiState) 
     }
 
     let mut lines = Vec::new();
+    let host_w = host_width(&snap.models);
     lines.push(Line::from(vec![Span::styled(
         format!(
-            "{:<28} {:<8} {:>5} {:>5} {:>7} {:>7} {:>7} {:>11} {:>11} {:>6}  {}",
+            "{:<28} {:<host_w$} {:>5} {:>5} {:>7} {:>7} {:>7} {:>11} {:>11} {:>6}  {}",
             "MODEL",
-            "ENDPOINT",
+            "HOST",
             "RUN",
             "WAIT",
             "KV%",
@@ -246,12 +247,35 @@ fn draw_models(f: &mut Frame, area: Rect, snap: &Snapshot, state: &mut UiState) 
             "QUEUE",
             "E2E",
             "CACHE",
-            "HISTORY"
+            "HISTORY",
+            host_w = host_w
         ),
         Style::new().bold().dim(),
     )]));
 
-    for m in &snap.models {
+    // Group rows by host: sort stably by the hostname (port stripped) so
+    // every endpoint of one machine forms a contiguous block, with the
+    // scrape order kept inside each block. Headers appear only when more
+    // than one host is present.
+    let hosts: Vec<String> = snap.models.iter().map(|m| host_of(&m.endpoint)).collect();
+    let mut order: Vec<usize> = (0..snap.models.len()).collect();
+    order.sort_by(|&a, &b| host_key(&hosts[a]).cmp(host_key(&hosts[b])));
+    let mut keys: Vec<&str> = hosts.iter().map(|h| host_key(h)).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let multi_host = keys.len() > 1;
+    let mut last_host: Option<&str> = None;
+
+    for &i in &order {
+        let m = &snap.models[i];
+        let host = &hosts[i];
+        if multi_host && last_host != Some(host_key(host)) {
+            lines.push(Line::from(Span::styled(
+                format!(" {} ", host_key(host)),
+                Style::new().fg(Color::Blue).bold().dim(),
+            )));
+            last_host = Some(host_key(host));
+        }
         let key = format!("{}|{}", m.endpoint, m.model);
 
         // Tok/s sparkline tracks the blended rate: prompt + generation tok/s.
@@ -305,7 +329,7 @@ fn draw_models(f: &mut Frame, area: Rect, snap: &Snapshot, state: &mut UiState) 
                 Style::new().fg(Color::Cyan).bold(),
             ),
             Span::styled(
-                format!("{:<8} ", short_port(&m.endpoint)),
+                format!("{:<host_w$} ", truncate(host, host_w), host_w = host_w),
                 Style::new().dim(),
             ),
             Span::styled(
@@ -397,10 +421,16 @@ fn draw_detail(f: &mut Frame, area: Rect, snap: &Snapshot) {
     }
 
     let mut lines = Vec::new();
+    let host_w = host_width(&snap.models);
     lines.push(Line::from(vec![Span::styled(
         format!(
-            "{:<28} {:<8} {:>15} {:>15} {:>9}",
-            "MODEL", "ENDPOINT", "ITL", "TPOT", "SPEC"
+            "{:<28} {:<host_w$} {:>15} {:>15} {:>9}",
+            "MODEL",
+            "HOST",
+            "ITL",
+            "TPOT",
+            "SPEC",
+            host_w = host_w
         ),
         Style::new().bold().dim(),
     )]));
@@ -416,7 +446,11 @@ fn draw_detail(f: &mut Frame, area: Rect, snap: &Snapshot) {
                 Style::new().fg(Color::Cyan).bold(),
             ),
             Span::styled(
-                format!("{:<8} ", short_port(&m.endpoint)),
+                format!(
+                    "{:<host_w$} ",
+                    truncate(&host_of(&m.endpoint), host_w),
+                    host_w = host_w
+                ),
                 Style::new().dim(),
             ),
             Span::styled(
@@ -546,10 +580,25 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
-fn short_port(url: &str) -> String {
-    let rest = url.split("://").nth(1).unwrap_or("");
-    let hostport = rest.split('/').next().unwrap_or("");
-    hostport.split(':').nth(1).unwrap_or(hostport).to_string()
+/// Host key of an endpoint's "host[:port]" label: the hostname without the
+/// port, so all endpoints on one machine share a group. Falls back to the
+/// whole label when there is no numeric port.
+fn host_key(host: &str) -> &str {
+    match host.rsplit_once(':') {
+        Some((head, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => host,
+    }
+}
+
+/// Width of the HOST column: the widest host label, clamped to 4..=16 so
+/// long hostnames truncate instead of pushing the table off screen.
+fn host_width(models: &[crate::metrics::ModelStats]) -> usize {
+    models
+        .iter()
+        .map(|m| host_of(&m.endpoint).chars().count())
+        .max()
+        .unwrap_or(4)
+        .clamp(4, 16)
 }
 
 /// Extract "host:port" from an error string like "vLLM http://127.0.0.1:8107/metrics: ...".
@@ -1158,5 +1207,80 @@ mod issue10_ui_tests {
     fn status_bar_lists_the_clients_key() {
         let text = draw_with(&mut UiState::default(), &Snapshot::default());
         assert!(text.contains("c clients"), "key hint missing: {text}");
+    }
+}
+
+#[cfg(test)]
+mod issue12_ui_tests {
+    use super::*;
+    use crate::metrics::ModelStats;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn draw_text(snap: &Snapshot) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(220, 24)).unwrap();
+        let mut state = UiState::default();
+        terminal.draw(|f| draw(f, snap, &mut state)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    fn model(model: &str, endpoint: &str) -> ModelStats {
+        ModelStats {
+            model: model.to_string(),
+            endpoint: endpoint.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn draw_renders_a_host_column() {
+        let snap = Snapshot {
+            models: vec![model("m1", "http://gpu-b:8107/metrics")],
+            ..Default::default()
+        };
+        let text = draw_text(&snap);
+        assert!(text.contains("HOST"), "header missing: {text}");
+        assert!(text.contains("gpu-b:8107"), "host missing: {text}");
+        assert!(!text.contains("ENDPOINT"), "old header leaked: {text}");
+    }
+
+    #[test]
+    fn draw_groups_rows_by_host_even_when_urls_interleave() {
+        let snap = Snapshot {
+            models: vec![
+                model("m-b", "http://gpu-h2:8104/metrics"),
+                model("m-a", "http://gpu-h1:8104/metrics"),
+                model("m-c", "http://gpu-h1:8107/metrics"),
+            ],
+            ..Default::default()
+        };
+        let text = draw_text(&snap);
+        let h1 = text.find(" gpu-h1 ").expect("gpu-h1 header missing");
+        let h2 = text.find(" gpu-h2 ").expect("gpu-h2 header missing");
+        assert!(h1 < h2, "rows must group by host: {text}");
+        assert!(text.contains("m-a") && text.contains("m-b") && text.contains("m-c"));
+    }
+
+    #[test]
+    fn draw_shows_no_host_headers_for_a_single_host() {
+        let snap = Snapshot {
+            models: vec![
+                model("m1", "http://127.0.0.1:8104/metrics"),
+                model("m2", "http://127.0.0.1:8107/metrics"),
+            ],
+            ..Default::default()
+        };
+        let text = draw_text(&snap);
+        // Same host, two ports: no group headers, one HOST value per row.
+        assert!(
+            !text.contains(" 127.0.0.1 "),
+            "unexpected host header: {text}"
+        );
+        assert!(text.contains("127.0.0.1:8104") && text.contains("127.0.0.1:8107"));
     }
 }
