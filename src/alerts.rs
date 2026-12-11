@@ -7,13 +7,13 @@
 //! and all time comes from the caller's `now` parameter. It does no I/O
 //! and reads no clock.
 //!
-//! Staged rollout (epic #33): the rule config schema and the
-//! `--print-metrics` catalog are wired in, and TUI surfacing and the
-//! watch-mode migration land in follow-up issues. The shared [`History`]
+//! Staged rollout (epic #33): the rule config schema, the
+//! `--print-metrics` catalog, and the TUI surfacing are wired in, and the
+//! watch-mode migration lands in a follow-up issue. The shared [`History`]
 //! ring buffer is already used by the TUI sparklines.
 
-// The rule, state, and event types gain their remaining production
-// callers in the follow-up epic issues; allow unused parts for now.
+// The notify flag gains its production caller in the watch-mode migration
+// issue; allow unused parts for now.
 #![allow(dead_code)]
 
 use std::{
@@ -312,6 +312,10 @@ pub enum Transition {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlertEvent {
     pub rule_id: String,
+    /// The series key the event is about: "endpoint|model" for model
+    /// series, "gpu<index>" for GPU series, or the endpoint URL for the
+    /// endpoint series. The TUI maps events to rows with this key.
+    pub series: String,
     pub severity: Severity,
     pub message: String,
     pub transition: Transition,
@@ -499,6 +503,7 @@ fn eval_series(
             st.firing = false;
             events.push(AlertEvent {
                 rule_id: rule.id.clone(),
+                series: key.to_string(),
                 severity: rule.severity,
                 message: cleared_message(rule, key),
                 transition: Transition::Cleared,
@@ -526,6 +531,7 @@ fn eval_series(
     st.last_fire = Some(now);
     events.push(AlertEvent {
         rule_id: rule.id.clone(),
+        series: key.to_string(),
         severity: rule.severity,
         message: fired_message(rule, key, value),
         transition: Transition::Fired,
@@ -1309,6 +1315,15 @@ mod tests {
         assert!(is_known_metric("kv_cache_perc"));
         assert!(is_known_metric("endpoint_up"));
         assert!(!is_known_metric("kv_cache_percent"));
+    }
+
+    #[test]
+    fn events_carry_the_series_key() {
+        let mut state = AlertState::default();
+        let events = evaluate(&[rule(Condition::Above)], &kv_snap(0.95), &mut state, 0);
+        assert_eq!(events.len(), 1);
+        // The TUI maps events to rows with this key.
+        assert_eq!(events[0].series, "http://h:8104/metrics|m1");
     }
 
     #[test]

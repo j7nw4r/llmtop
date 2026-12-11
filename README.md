@@ -35,7 +35,7 @@ Triton on `:8105` and `:8106`.
 Endpoints that are down (e.g. the model `llm-switch` isn't running) show as dim
 `down:` in the status bar rather than an error.
 
-Keys: `q` / `Esc` quit, `d` per-model detail, `c` per-client view.
+Keys: `q` / `Esc` quit, `d` per-model detail, `c` per-client view, `a` alert log.
 
 ## Config file
 

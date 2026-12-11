@@ -1,7 +1,7 @@
 //! TUI rendering.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -14,7 +14,7 @@ use ratatui::{
 };
 
 use crate::{
-    alerts::History,
+    alerts::{AlertEvent, History, Severity, Transition},
     metrics::{host_of, Snapshot},
 };
 
@@ -25,6 +25,44 @@ const SPARK_HISTORY_LEN: usize = 90;
 
 /// How long the Models panel flashes after the served model changes.
 const SWAP_FLASH: Duration = Duration::from_secs(4);
+
+/// How long a transient info line (model swap, endpoint recovery) stays
+/// in the status area.
+const INFO_FLASH: Duration = Duration::from_secs(4);
+
+/// Number of entries the alert log panel keeps.
+const ALERT_LOG_CAP: usize = 200;
+
+/// One alert currently firing on a series.
+#[derive(Debug, Clone)]
+pub struct ActiveAlert {
+    /// The series key the alert fired on: "endpoint|model" for model
+    /// series, "gpu<index>" for GPU series, or the endpoint URL.
+    pub series: String,
+    pub severity: Severity,
+    pub message: String,
+}
+
+/// What kind of entry an alert log line is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogKind {
+    /// The rule fired.
+    Fired,
+    /// The rule recovered.
+    Cleared,
+    /// An info event, such as a model swap.
+    Info,
+}
+
+/// One line of the alert log panel.
+#[derive(Debug, Clone)]
+pub struct AlertLogEntry {
+    /// Wall-clock time HH:MM:SS when the entry was recorded.
+    pub time: String,
+    pub kind: LogKind,
+    pub severity: Severity,
+    pub text: String,
+}
 
 #[derive(Default)]
 pub struct UiState {
@@ -47,6 +85,104 @@ pub struct UiState {
     /// When true the middle panel is replaced by the per-client view built
     /// from the nginx access log (toggled with `c`).
     pub clients: bool,
+    /// Alerts currently firing, in fire order. Row markers consult this
+    /// list and the status strip shows the last entry.
+    pub alert_active: Vec<ActiveAlert>,
+    /// Alert log entries, oldest first, capped at [`ALERT_LOG_CAP`]. The
+    /// `a` panel renders it.
+    pub alert_log: VecDeque<AlertLogEntry>,
+    /// Transient info line (model swap, endpoint recovery) and when it
+    /// expires.
+    pub info_line: Option<(Instant, String)>,
+    /// When true the middle panel is replaced by the alert log (toggled
+    /// with `a`).
+    pub alerts: bool,
+}
+
+/// Record engine events into the UI state: update the active alerts and
+/// append log entries. Fired events activate the series marker and strip;
+/// cleared events deactivate them and raise a transient recovery line.
+pub fn apply_events(state: &mut UiState, events: &[AlertEvent]) {
+    for e in events {
+        match e.transition {
+            Transition::Fired => {
+                state.alert_active.retain(|a| a.series != e.series);
+                state.alert_active.push(ActiveAlert {
+                    series: e.series.clone(),
+                    severity: e.severity,
+                    message: e.message.clone(),
+                });
+                push_log(state, LogKind::Fired, e.severity, &e.message);
+            }
+            Transition::Cleared => {
+                state.alert_active.retain(|a| a.series != e.series);
+                push_log(state, LogKind::Cleared, e.severity, &e.message);
+                state.info_line = Some((Instant::now() + INFO_FLASH, e.message.clone()));
+            }
+        }
+    }
+}
+
+/// Append one entry to the alert log, dropping the oldest when the cap
+/// is exceeded.
+fn push_log(state: &mut UiState, kind: LogKind, severity: Severity, text: &str) {
+    state.alert_log.push_back(AlertLogEntry {
+        time: now_hms(),
+        kind,
+        severity,
+        text: text.to_string(),
+    });
+    if state.alert_log.len() > ALERT_LOG_CAP {
+        state.alert_log.pop_front();
+    }
+}
+
+/// Current wall-clock time as HH:MM:SS for the alert log.
+fn now_hms() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!(
+        "{:02}:{:02}:{:02}",
+        secs / 3600 % 24,
+        secs / 60 % 60,
+        secs % 60
+    )
+}
+
+/// Status color for one severity level.
+fn sev_color(s: Severity) -> Color {
+    match s {
+        Severity::Info => Color::Cyan,
+        Severity::Warn => Color::Yellow,
+        Severity::Crit => Color::Red,
+    }
+}
+
+/// Short severity tag for the alert log.
+fn sev_tag(s: Severity) -> &'static str {
+    match s {
+        Severity::Info => "info",
+        Severity::Warn => "warn",
+        Severity::Crit => "crit",
+    }
+}
+
+/// The highest-severity active alert on one series key, if any.
+fn active_alert<'a>(state: &'a UiState, series: &str) -> Option<&'a ActiveAlert> {
+    state
+        .alert_active
+        .iter()
+        .filter(|a| a.series == series)
+        .max_by_key(|a| a.severity)
+}
+
+/// The marker span for an alerted row: "! " colored by the highest active
+/// severity on the series, or None when the series has no active alert.
+fn alert_marker(state: &UiState, series: &str) -> Option<Span<'static>> {
+    active_alert(state, series)
+        .map(|a| Span::styled("! ", Style::new().fg(sev_color(a.severity)).bold()))
 }
 
 pub fn draw(f: &mut Frame, snap: &Snapshot, state: &mut UiState) {
@@ -60,15 +196,17 @@ pub fn draw(f: &mut Frame, snap: &Snapshot, state: &mut UiState) {
         ])
         .split(f.area());
 
-    draw_gpus(f, outer[0], snap);
+    draw_gpus(f, outer[0], snap, state);
     if state.clients {
         draw_clients(f, outer[1], snap);
     } else if state.detail {
         draw_detail(f, outer[1], snap);
+    } else if state.alerts {
+        draw_alerts(f, outer[1], state);
     } else {
         draw_models(f, outer[1], snap, state);
     }
-    draw_status(f, outer[2], snap);
+    draw_status(f, outer[2], snap, state);
 }
 
 fn heat(pct: f64) -> Color {
@@ -97,7 +235,7 @@ fn sparkline(vals: impl Iterator<Item = f64>, hi: f64) -> String {
     vals.map(|v| spark_char(v, hi)).collect()
 }
 
-fn draw_gpus(f: &mut Frame, area: Rect, snap: &Snapshot) {
+fn draw_gpus(f: &mut Frame, area: Rect, snap: &Snapshot, state: &UiState) {
     let block = Block::new()
         .title(" GPUs ")
         .borders(Borders::ALL)
@@ -138,7 +276,7 @@ fn draw_gpus(f: &mut Frame, area: Rect, snap: &Snapshot) {
         }
         let field = 5 + annot_w;
         name.push_str(&" ".repeat(field.saturating_sub(name.chars().count())));
-        lines.push(Line::from(vec![
+        let mut row = vec![
             Span::styled(name, Style::new().bold().fg(Color::Cyan)),
             Span::styled("util ", Style::new().dim()),
             bar(g.util_pct, bar_w, heat(g.util_pct)),
@@ -158,7 +296,11 @@ fn draw_gpus(f: &mut Frame, area: Rect, snap: &Snapshot) {
             ),
             Span::styled(format!("{:.0}°C", g.temp_c), heat(g.temp_c * 10.0)),
             Span::styled(format!("  {:.0}W", g.power_w), Style::new().dim()),
-        ]));
+        ];
+        if let Some(marker) = alert_marker(state, &format!("gpu{}", g.index)) {
+            row.insert(0, marker);
+        }
+        lines.push(Line::from(row));
     }
     let p = Paragraph::new(lines);
     f.render_widget(p, inner);
@@ -191,6 +333,11 @@ fn draw_models(f: &mut Frame, area: Rect, snap: &Snapshot, state: &mut UiState) 
     // a gap still flashes against it.
     if swap_detected(&state.last_seen_model, &snap.served_model) {
         state.swap_flash_until = Some(Instant::now() + SWAP_FLASH);
+        if let Some(model) = &snap.served_model {
+            let text = format!("model swapped to {model}");
+            state.info_line = Some((Instant::now() + INFO_FLASH, text.clone()));
+            push_log(state, LogKind::Info, Severity::Info, &text);
+        }
     }
     if let Some(cur) = &snap.served_model {
         state.last_seen_model = Some(cur.clone());
@@ -317,7 +464,7 @@ fn draw_models(f: &mut Frame, area: Rect, snap: &Snapshot, state: &mut UiState) 
             None => String::new(),
         };
 
-        lines.push(Line::from(vec![
+        let mut row = vec![
             Span::styled(
                 format!("{:<28}", truncate(&m.model, 28)),
                 Style::new().fg(Color::Cyan).bold(),
@@ -409,8 +556,49 @@ fn draw_models(f: &mut Frame, area: Rect, snap: &Snapshot, state: &mut UiState) 
             ),
             Span::styled(format!("  kv {kv_spark}"), Style::new().fg(heat(kv_pct))),
             Span::styled(format!("  q {q_spark}"), Style::new().fg(Color::Blue).dim()),
-        ]));
+        ];
+        if let Some(marker) = alert_marker(state, &key) {
+            row.insert(0, marker);
+        }
+        lines.push(Line::from(row));
     }
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Alert log panel: the event feed (fires, recoveries, info events) that
+/// the `a` key toggles. Newest entry at the bottom.
+fn draw_alerts(f: &mut Frame, area: Rect, state: &UiState) {
+    let block = Block::new()
+        .title(" Alerts ")
+        .borders(Borders::ALL)
+        .border_style(Style::new().dim());
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    if state.alert_log.is_empty() {
+        f.render_widget(Paragraph::new("no alert events yet").dim(), inner);
+        return;
+    }
+
+    let mut lines: Vec<Line> = state
+        .alert_log
+        .iter()
+        .rev()
+        .take(inner.height as usize)
+        .map(|e| {
+            let (tag, color) = match e.kind {
+                LogKind::Fired => (sev_tag(e.severity).to_string(), sev_color(e.severity)),
+                LogKind::Cleared => ("ok".to_string(), Color::Green),
+                LogKind::Info => ("info".to_string(), Color::Cyan),
+            };
+            Line::from(vec![
+                Span::styled(format!("{} ", e.time), Style::new().dim()),
+                Span::styled(format!("[{tag}] "), Style::new().fg(color)),
+                Span::styled(e.text.clone(), Style::new()),
+            ])
+        })
+        .collect();
+    lines.reverse();
     f.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -539,7 +727,7 @@ fn draw_clients(f: &mut Frame, area: Rect, snap: &Snapshot) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-fn draw_status(f: &mut Frame, area: Rect, snap: &Snapshot) {
+fn draw_status(f: &mut Frame, area: Rect, snap: &Snapshot, state: &UiState) {
     // Connection-refused is normal for endpoints whose model isn't running;
     // show those compactly as "port N idle" instead of the full error text.
     let is_soft = |e: &String| e.contains("error sending request");
@@ -566,8 +754,23 @@ fn draw_status(f: &mut Frame, area: Rect, snap: &Snapshot) {
         Span::styled(" q quit ", Style::new().fg(Color::Black).bg(Color::Gray)),
         Span::styled(" d detail ", Style::new().fg(Color::Black).bg(Color::Gray)),
         Span::styled(" c clients ", Style::new().fg(Color::Black).bg(Color::Gray)),
+        Span::styled(" a alerts ", Style::new().fg(Color::Black).bg(Color::Gray)),
         Span::styled(" ", Style::new()),
     ];
+    // Alert strip: the most recent active alert, colored by severity.
+    if let Some(a) = state.alert_active.last() {
+        spans.push(Span::styled(
+            format!(" ! {} ", a.message),
+            Style::new().fg(sev_color(a.severity)).bold(),
+        ));
+    }
+    // Transient info line: model swaps and endpoint recoveries fade after
+    // INFO_FLASH.
+    if let Some((until, text)) = &state.info_line {
+        if Instant::now() < *until {
+            spans.push(Span::styled(format!(" {text} "), Style::new().dim()));
+        }
+    }
     if !hard.is_empty() {
         spans.push(Span::styled(
             format!("errors: {}", hard.join(" | ")),
@@ -1319,6 +1522,225 @@ mod issue3_ui_tests {
         let text: String = cells.iter().map(|c| c.0.clone()).collect();
         // No numeric preemption value renders for a missing metric.
         assert!(!text.contains("123"), "unexpected preemption value: {text}");
+    }
+}
+
+#[cfg(test)]
+mod issue31_ui_tests {
+    use super::*;
+    use crate::alerts::{self, AlertRule, AlertState, Condition, Severity};
+    use crate::metrics::{GpuStats, ModelStats};
+    use ratatui::{backend::TestBackend, Terminal};
+    use std::time::Duration;
+
+    /// Draw each snapshot in order into one persistent state and return
+    /// the final buffer as one string per row.
+    fn draw_rows(state: &mut UiState, snaps: &[Snapshot]) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(220, 24)).unwrap();
+        for snap in snaps {
+            terminal.draw(|f| draw(f, snap, state)).unwrap();
+        }
+        let buf = terminal.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    /// Draw each snapshot in order and return one (symbol, fg color) pair
+    /// per buffer cell, in row-major order.
+    fn draw_cells(state: &mut UiState, snaps: &[Snapshot]) -> Vec<(String, Color)> {
+        let mut terminal = Terminal::new(TestBackend::new(220, 24)).unwrap();
+        for snap in snaps {
+            terminal.draw(|f| draw(f, snap, state)).unwrap();
+        }
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| (c.symbol().to_string(), c.style().fg.unwrap_or(Color::Reset)))
+            .collect()
+    }
+
+    fn hot_snap() -> Snapshot {
+        kv_snap(0.95)
+    }
+
+    fn cool_snap() -> Snapshot {
+        kv_snap(0.5)
+    }
+
+    fn kv_snap(kv: f64) -> Snapshot {
+        Snapshot {
+            models: vec![ModelStats {
+                model: "m1".to_string(),
+                endpoint: "http://127.0.0.1:8104/metrics".to_string(),
+                kv_cache_perc: kv,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// Run the default rules over one snapshot and record the events into
+    /// the UI state, the way the poller wiring does.
+    fn step(engine: &mut AlertState, snap: &Snapshot, now: i64, state: &mut UiState) {
+        let events = alerts::evaluate(&alerts::default_rules(), snap, engine, now);
+        apply_events(state, &events);
+    }
+
+    #[test]
+    fn fired_rule_shows_row_marker_and_strip() {
+        let mut state = UiState::default();
+        let mut engine = AlertState::default();
+        step(&mut engine, &hot_snap(), 0, &mut state);
+        assert_eq!(state.alert_active.len(), 1, "one alert must be active");
+        let rows = draw_rows(&mut state, &[hot_snap()]);
+        let model_row = rows
+            .iter()
+            .find(|r| r.contains("m1"))
+            .expect("model row missing");
+        assert!(model_row.contains('!'), "row marker missing: {model_row}");
+        let status = rows.last().expect("status row missing");
+        assert!(
+            status.contains("KV cache above 90% on m1"),
+            "alert strip missing: {status}"
+        );
+    }
+
+    #[test]
+    fn clearing_the_condition_clears_marker_and_strip() {
+        let mut state = UiState::default();
+        let mut engine = AlertState::default();
+        step(&mut engine, &hot_snap(), 0, &mut state);
+        step(&mut engine, &cool_snap(), 10, &mut state);
+        assert!(state.alert_active.is_empty(), "alert must clear");
+        let rows = draw_rows(&mut state, &[cool_snap()]);
+        assert!(
+            !rows.iter().any(|r| r.contains('!')),
+            "marker still shown: {rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|r| r.contains("KV cache above 90%")),
+            "strip still shown: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn gpu_marker_renders_on_the_gpu_row_in_severity_color() {
+        let rule = AlertRule {
+            id: "gpu-hot".to_string(),
+            metric: "util_pct".to_string(),
+            condition: Condition::Above,
+            threshold: 90.0,
+            sustain: Duration::ZERO,
+            cooldown: Duration::ZERO,
+            severity: Severity::Crit,
+            message: None,
+            notify: false,
+            model_glob: None,
+        };
+        let snap = Snapshot {
+            gpus: vec![GpuStats {
+                index: 0,
+                util_pct: 95.0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut state = UiState::default();
+        let mut engine = AlertState::default();
+        let events = alerts::evaluate(std::slice::from_ref(&rule), &snap, &mut engine, 0);
+        apply_events(&mut state, &events);
+        let rows = draw_rows(&mut state, std::slice::from_ref(&snap));
+        let gpu_row = rows
+            .iter()
+            .find(|r| r.contains("GPU0"))
+            .expect("GPU row missing");
+        assert!(gpu_row.contains('!'), "GPU marker missing: {gpu_row}");
+        let cells = draw_cells(&mut state, std::slice::from_ref(&snap));
+        let red_marks = cells
+            .iter()
+            .filter(|(s, c)| s == "!" && *c == Color::Red)
+            .count();
+        assert!(red_marks > 0, "crit marker must render in red: {cells:?}");
+    }
+
+    #[test]
+    fn alert_log_panel_lists_events() {
+        let mut state = UiState {
+            alerts: true,
+            ..Default::default()
+        };
+        let mut engine = AlertState::default();
+        step(&mut engine, &hot_snap(), 0, &mut state);
+        let text = draw_rows(&mut state, &[hot_snap()]).join("");
+        assert!(text.contains("Alerts"), "panel missing: {text}");
+        assert!(text.contains("[warn]"), "severity tag missing: {text}");
+        assert!(
+            text.contains("KV cache above 90% on m1"),
+            "event text missing: {text}"
+        );
+    }
+
+    #[test]
+    fn alert_log_panel_shows_placeholder_when_empty() {
+        let mut state = UiState {
+            alerts: true,
+            ..Default::default()
+        };
+        let text = draw_rows(&mut state, &[Snapshot::default()]).join("");
+        assert!(
+            text.contains("no alert events yet"),
+            "placeholder missing: {text}"
+        );
+    }
+
+    #[test]
+    fn model_swap_renders_transient_info_line() {
+        let mut state = UiState::default();
+        let swap = |model: &str| Snapshot {
+            served_model: Some(model.to_string()),
+            ..Default::default()
+        };
+        let text = draw_rows(&mut state, &[swap("qwen"), swap("inkling")]).join("");
+        assert!(
+            text.contains("model swapped to inkling"),
+            "swap info line missing: {text}"
+        );
+    }
+
+    #[test]
+    fn endpoint_recovery_renders_transient_info_line() {
+        let mut state = UiState::default();
+        let mut engine = AlertState::default();
+        let down = Snapshot {
+            errors: vec!["vLLM http://down:8107/metrics: refused".to_string()],
+            ..Default::default()
+        };
+        step(&mut engine, &down, 0, &mut state);
+        let up = Snapshot {
+            models: vec![ModelStats {
+                endpoint: "http://down:8107/metrics".to_string(),
+                model: "m1".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        step(&mut engine, &up, 10, &mut state);
+        let rows = draw_rows(&mut state, &[up]);
+        let status = rows.last().expect("status row missing");
+        assert!(
+            status.contains("recovered"),
+            "recovery info line missing: {status}"
+        );
+    }
+
+    #[test]
+    fn status_bar_lists_the_alerts_key() {
+        let rows = draw_rows(&mut UiState::default(), &[Snapshot::default()]);
+        let status = rows.last().expect("status row missing");
+        assert!(status.contains("a alerts"), "key hint missing: {status}");
     }
 }
 

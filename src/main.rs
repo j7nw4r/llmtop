@@ -75,6 +75,14 @@ fn served_model() -> Option<String> {
     metrics::last_model_path().and_then(|p| metrics::read_last_model(&p))
 }
 
+/// Current Unix time in seconds for the alert engine.
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 /// Best-effort desktop notification via notify-send. Ignored when the
 /// binary is missing or the call fails.
 fn notify(message: &str) {
@@ -125,10 +133,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let settings = config::resolve(&cli_args, file.as_ref());
 
-    // Validate the alert rules at startup so a bad config fails fast.
-    // The engine and the active modes consume the list in follow-up epic
-    // issues; here it only proves the config is valid.
-    let _active_rules = match config::alert_rules(file.as_ref(), !cli.no_default_alerts) {
+    // Validate the alert rules at startup so a bad config fails fast. The
+    // TUI poller thread feeds the validated list to the alert engine.
+    let active_rules = match config::alert_rules(file.as_ref(), !cli.no_default_alerts) {
         Ok(rules) => rules,
         Err(e) => {
             eprintln!("llmtop: {e}");
@@ -211,7 +218,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
-    // Poller thread: fetch + diff counters, ship snapshots over a channel.
+    // Poller thread: fetch + diff counters, run the alert engine over the
+    // snapshot, and ship the snapshot plus the engine events over a
+    // channel.
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let client = reqwest::blocking::Client::new();
@@ -220,6 +229,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let mut triton_state = metrics::TritonState::new();
         let mut nginx_state = nginx::NginxState::new();
         let nginx_path = nginx.map(std::path::PathBuf::from);
+        let mut alert_state = alerts::AlertState::default();
         loop {
             let started = Instant::now();
             let mut snap = metrics::poll_once(
@@ -234,7 +244,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             snap.served_model = served_model();
             metrics::attach_served_models_from_config(&mut snap);
             metrics::attach_clients(&mut snap, nginx_path.as_deref(), &mut nginx_state);
-            if tx.send(snap).is_err() {
+            let events = alerts::evaluate(&active_rules, &snap, &mut alert_state, now_unix());
+            if tx.send((snap, events)).is_err() {
                 break;
             }
             let elapsed = started.elapsed();
@@ -273,7 +284,7 @@ fn run(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     state: &mut ui::UiState,
     snap: &mut metrics::Snapshot,
-    rx: &mpsc::Receiver<metrics::Snapshot>,
+    rx: &mpsc::Receiver<(metrics::Snapshot, Vec<alerts::AlertEvent>)>,
 ) -> Result<(), Box<dyn Error>> {
     loop {
         terminal.draw(|f| ui::draw(f, snap, state))?;
@@ -286,10 +297,17 @@ fn run(
                         KeyCode::Char('d') => {
                             state.detail = !state.detail;
                             state.clients = false;
+                            state.alerts = false;
                         }
                         KeyCode::Char('c') => {
                             state.clients = !state.clients;
                             state.detail = false;
+                            state.alerts = false;
+                        }
+                        KeyCode::Char('a') => {
+                            state.alerts = !state.alerts;
+                            state.detail = false;
+                            state.clients = false;
                         }
                         _ => {}
                     }
@@ -297,8 +315,10 @@ fn run(
             }
         }
 
-        // Drain all pending snapshots, keep the newest.
-        while let Ok(newer) = rx.try_recv() {
+        // Drain all pending snapshots, keep the newest, and record the
+        // engine events into the UI state.
+        while let Ok((newer, events)) = rx.try_recv() {
+            ui::apply_events(state, &events);
             *snap = newer;
         }
     }
