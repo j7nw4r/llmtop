@@ -11,7 +11,7 @@
 - **GPU mapping**: each GPU row is labeled with the model it serves (e.g. `GPU1 -> qwen4-35b-a3b`), joined from the per-profile placement in `~/.config/llm-switch/<model>-gpu` (`0`, `1`, `both`, or `tp2`) and the running vLLM engine rows.
 - **Clients** (`c` key): vLLM doesn't label requests by client, so per-client activity is inferred from the nginx access log in front of the LLM endpoints (`--nginx PATH`): requests per client in the last 60 s, each client's share of the request volume, an estimated tok/s (the share applied to the measured token counters), and seconds since the last request. Only `/v1/...` routes count as LLM traffic.
 - **Cluster mode**: endpoints can live on any hosts (`--vllm http://h1:8104/metrics,http://h2:8107/metrics --dcgm http://h1:9400/metrics`). Every endpoint is fetched concurrently, each row shows its `host:port`, and rows group under a host header when more than one host is in play.
-- **Watch mode** (`--watch`): alert mode for systemd user services. Polls without a UI, prints alerts, sends a `notify-send` notification when available, and exits non-zero when KV-cache usage exceeds 90%, a preemption counter (`vllm:num_preemptions_total`) rises above zero, or a vLLM endpoint goes down.
+- **Watch mode** (`--watch`): alert mode for systemd user services. Polls without a UI, evaluates the configured rules (plus the built-in defaults unless `--no-default-alerts`), prints fired alerts, sends a `notify-send` notification per rule that sets `notify = true`, and exits non-zero when a `crit`-severity alert fires. `warn` and `info` alerts log only. A condition that holds fires once, so alerts do not repeat at poll rate.
 
 No instrumentation required: everything comes from metrics endpoints that vLLM, Triton, and DCGM already expose.
 
@@ -25,7 +25,7 @@ llmtop --triton http://127.0.0.1:8105/metrics   # embeddings server
 llmtop --nginx /var/log/nginx/access.log    # per-client attribution
 llmtop --interval 200                   # faster refresh (ms)
 llmtop --once                           # debug: print one snapshot as JSON-ish and exit
-llmtop --watch                          # alert mode: notify and exit non-zero on KV > 90%, preemptions, or a vLLM endpoint down
+llmtop --watch                          # alert mode: log alerts, notify per rule, exit non-zero on a crit alert
 llmtop --print-metrics                  # print the metric names an [[alert]] rule can use, and exit
 llmtop --no-default-alerts              # skip the three built-in default alert rules
 ```
