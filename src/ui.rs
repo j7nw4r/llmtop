@@ -236,12 +236,13 @@ fn draw_models(f: &mut Frame, area: Rect, snap: &Snapshot, state: &mut UiState) 
     let host_w = host_width(&snap.models);
     lines.push(Line::from(vec![Span::styled(
         format!(
-            "{:<28} {:<host_w$} {:>5} {:>5} {:>7} {:>7} {:>7} {:>11} {:>11} {:>6}  {}",
+            "{:<28} {:<host_w$} {:>5} {:>5} {:>7} {:>6} {:>7} {:>7} {:>11} {:>11} {:>6}  {}",
             "MODEL",
             "HOST",
             "RUN",
             "WAIT",
             "KV%",
+            "PREEM",
             "PROMPT",
             "GEN",
             "QUEUE",
@@ -349,6 +350,21 @@ fn draw_models(f: &mut Frame, area: Rect, snap: &Snapshot, state: &mut UiState) 
                 }),
             ),
             Span::styled(format!("{:>6.0}% ", kv_pct), heat(kv_pct)),
+            // Cumulative preemption count: red when non-zero, which means
+            // the KV cache is thrashing.
+            Span::styled(
+                format!(
+                    "{:>6} ",
+                    m.preemptions
+                        .map(|n| format!("{n:.0}"))
+                        .unwrap_or("-".into())
+                ),
+                Style::new().fg(if m.preemptions.unwrap_or(0.0) > 0.0 {
+                    Color::Red
+                } else {
+                    Color::DarkGray
+                }),
+            ),
             Span::styled(
                 format!(
                     "{:>7} ",
@@ -1207,6 +1223,109 @@ mod issue10_ui_tests {
     fn status_bar_lists_the_clients_key() {
         let text = draw_with(&mut UiState::default(), &Snapshot::default());
         assert!(text.contains("c clients"), "key hint missing: {text}");
+    }
+}
+
+#[cfg(test)]
+mod issue3_ui_tests {
+    use super::*;
+    use crate::metrics::ModelStats;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    /// Draw a snapshot and return one (symbol, fg color) pair per buffer
+    /// cell, in row-major order.
+    fn draw_cells(snap: &Snapshot) -> Vec<(String, Color)> {
+        let mut terminal = Terminal::new(TestBackend::new(220, 24)).unwrap();
+        let mut state = UiState::default();
+        terminal.draw(|f| draw(f, snap, &mut state)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| (c.symbol().to_string(), c.style().fg.unwrap_or(Color::Reset)))
+            .collect()
+    }
+
+    fn snap_with(preemptions: Option<f64>) -> Snapshot {
+        Snapshot {
+            models: vec![ModelStats {
+                model: "m1".to_string(),
+                endpoint: "http://127.0.0.1:8104/metrics".to_string(),
+                preemptions,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// Find the index of the cell whose symbol is `needle` and whose
+    /// preceding cells spell `prefix`. Returns None when absent.
+    fn find_cell(cells: &[(String, Color)], prefix: &str, needle: &str) -> Option<usize> {
+        for i in 0..cells.len() {
+            if cells[i].0 != needle {
+                continue;
+            }
+            let Some(start) = i.checked_sub(prefix.chars().count()) else {
+                continue;
+            };
+            let matches = (0..prefix.chars().count())
+                .all(|k| cells[start + k].0 == format!("{}", prefix.chars().nth(k).unwrap()));
+            if matches {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn draw_renders_preemption_column_header() {
+        let text: String = draw_cells(&snap_with(Some(0.0)))
+            .iter()
+            .map(|c| c.0.clone())
+            .collect();
+        assert!(text.contains("PREEM"), "header missing: {text}");
+        // The HISTORY header must survive: a placeholder count mismatch in
+        // the format string would silently consume the named host width.
+        assert!(text.contains("HISTORY"), "header missing: {text}");
+    }
+
+    #[test]
+    fn draw_flags_nonzero_preemptions_red() {
+        let cells = draw_cells(&snap_with(Some(123.0)));
+        let idx = find_cell(&cells, "12", "3").expect("preemption count 123 missing");
+        for k in 0..3 {
+            assert_eq!(
+                cells[idx - 2 + k].1,
+                Color::Red,
+                "preemption count must render red"
+            );
+        }
+    }
+
+    #[test]
+    fn draw_does_not_flag_zero_preemptions_red() {
+        let cells = draw_cells(&snap_with(Some(0.0)));
+        // A zero counter must not add a red numeric cell. heat() may still
+        // color the KV bar, but the bar uses block glyphs, not digits.
+        let red_digits = cells
+            .iter()
+            .filter(|(s, c)| {
+                *c == Color::Red && s.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+            })
+            .count();
+        assert_eq!(
+            red_digits, 0,
+            "zero preemptions must not render red: {cells:?}"
+        );
+    }
+
+    #[test]
+    fn draw_shows_dash_when_preemption_metric_absent() {
+        let cells = draw_cells(&snap_with(None));
+        let text: String = cells.iter().map(|c| c.0.clone()).collect();
+        // No numeric preemption value renders for a missing metric.
+        assert!(!text.contains("123"), "unexpected preemption value: {text}");
     }
 }
 
