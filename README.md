@@ -35,6 +35,25 @@ Endpoints that are down (e.g. the model `llm-switch` isn't running) show as dim
 
 Keys: `q` / `Esc` quit, `d` per-model detail, `c` per-client view.
 
+## Shell completion
+
+`llmtop completion <shell>` prints a tab-completion script for `bash`, `zsh`,
+`fish`, `elvish`, or `powershell`. For the current session:
+
+```sh
+source <(llmtop completion bash)   # bash
+source <(llmtop completion zsh)    # zsh
+llmtop completion fish | source    # fish
+```
+
+To install it permanently:
+
+```sh
+llmtop completion bash > ~/.local/share/bash-completion/completions/llmtop
+llmtop completion zsh  > "${fpath[1]}/_llmtop"
+llmtop completion fish > ~/.config/fish/completions/llmtop.fish
+```
+
 ## Layout
 
 | File | Purpose |

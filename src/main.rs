@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use clap::{CommandFactory, Parser, Subcommand};
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind},
     execute,
@@ -16,14 +17,53 @@ use crossterm::{
 use ratatui::{backend::CrosstermBackend, Terminal};
 
 const DEFAULT_DCGM: &str = "http://127.0.0.1:9400/metrics";
-const DEFAULT_VLLM: &[&str] = &[
-    "http://127.0.0.1:8104/metrics",
-    "http://127.0.0.1:8107/metrics",
-];
-const DEFAULT_TRITON: &[&str] = &[
-    "http://127.0.0.1:8105/metrics",
-    "http://127.0.0.1:8106/metrics",
-];
+const DEFAULT_VLLM: &str = "http://127.0.0.1:8104/metrics,http://127.0.0.1:8107/metrics";
+const DEFAULT_TRITON: &str = "http://127.0.0.1:8105/metrics,http://127.0.0.1:8106/metrics";
+const DEFAULT_INTERVAL_MS: u64 = 500;
+
+#[derive(Parser, Debug)]
+#[command(name = "llmtop", about = "htop-style monitor for local LLM inference")]
+struct Cli {
+    /// DCGM exporter metrics URL
+    #[arg(long, value_name = "URL", default_value = DEFAULT_DCGM)]
+    dcgm: String,
+
+    /// vLLM metrics URLs, comma-separated
+    #[arg(long, value_name = "URLS", default_value = DEFAULT_VLLM)]
+    vllm: String,
+
+    /// Triton metrics URLs, comma-separated
+    #[arg(long, value_name = "URLS", default_value = DEFAULT_TRITON)]
+    triton: String,
+
+    /// nginx access log for per-client attribution
+    #[arg(long, value_name = "PATH")]
+    nginx: Option<String>,
+
+    /// Poll interval in milliseconds
+    #[arg(long, value_name = "MS", default_value_t = DEFAULT_INTERVAL_MS)]
+    interval: u64,
+
+    /// Poll once, dump the snapshot, and exit
+    #[arg(long)]
+    once: bool,
+
+    /// Alert mode: print alerts and exit without a UI
+    #[arg(long)]
+    watch: bool,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand, Debug, PartialEq)]
+enum Command {
+    /// Print a shell completion script to stdout
+    Completion {
+        /// Shell to generate the script for
+        shell: clap_complete::Shell,
+    },
+}
 
 /// The model llm-switch last served, from `~/.config/llm-switch/last`.
 fn served_model() -> Option<String> {
@@ -39,54 +79,20 @@ fn notify(message: &str) {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let args: Vec<String> = std::env::args().collect();
-    let mut dcgm = DEFAULT_DCGM.to_string();
-    let mut vllm: Vec<String> = DEFAULT_VLLM.iter().map(|s| s.to_string()).collect();
-    let mut triton: Vec<String> = DEFAULT_TRITON.iter().map(|s| s.to_string()).collect();
-    let mut nginx: Option<String> = None;
-    let mut interval_ms: u64 = 500;
-    let mut once = false;
-    let mut watch = false;
+    let cli = Cli::parse();
 
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--dcgm" => {
-                i += 1;
-                dcgm = args.get(i).cloned().unwrap_or(dcgm);
-            }
-            "--vllm" => {
-                i += 1;
-                if let Some(a) = args.get(i) {
-                    vllm = a.split(',').map(|s| s.to_string()).collect();
-                }
-            }
-            "--triton" => {
-                i += 1;
-                if let Some(a) = args.get(i) {
-                    triton = a.split(',').map(|s| s.to_string()).collect();
-                }
-            }
-            "--nginx" => {
-                i += 1;
-                nginx = args.get(i).cloned();
-            }
-            "--interval" => {
-                i += 1;
-                if let Some(a) = args.get(i).and_then(|s| s.parse().ok()) {
-                    interval_ms = a;
-                }
-            }
-            "--once" => once = true,
-            "--watch" => watch = true,
-            "-h" | "--help" => {
-                println!("usage: llmtop [--dcgm URL] [--vllm URL1,URL2] [--triton URL1,URL2] [--nginx PATH] [--interval MS] [--once] [--watch]");
-                return Ok(());
-            }
-            other => return Err(format!("unknown argument: {other}").into()),
-        }
-        i += 1;
+    if let Some(Command::Completion { shell }) = cli.command {
+        clap_complete::generate(shell, &mut Cli::command(), "llmtop", &mut std::io::stdout());
+        return Ok(());
     }
+
+    let dcgm = cli.dcgm;
+    let vllm: Vec<String> = cli.vllm.split(',').map(str::to_string).collect();
+    let triton: Vec<String> = cli.triton.split(',').map(str::to_string).collect();
+    let nginx = cli.nginx;
+    let interval_ms = cli.interval;
+    let once = cli.once;
+    let watch = cli.watch;
 
     if watch {
         // Alert mode: poll without a UI, print alerts, notify, and exit
@@ -245,5 +251,89 @@ fn run(
         while let Ok(newer) = rx.try_recv() {
             *snap = newer;
         }
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+    use clap::Parser;
+
+    fn parse(args: &[&str]) -> Cli {
+        Cli::try_parse_from(args).expect("should parse")
+    }
+
+    #[test]
+    fn defaults_match_the_old_hand_rolled_parser() {
+        let cli = parse(&["llmtop"]);
+        assert_eq!(cli.dcgm, DEFAULT_DCGM);
+        assert_eq!(cli.vllm, DEFAULT_VLLM);
+        assert_eq!(cli.triton, DEFAULT_TRITON);
+        assert_eq!(cli.interval, DEFAULT_INTERVAL_MS);
+        assert_eq!(cli.nginx, None);
+        assert!(!cli.once);
+        assert!(!cli.watch);
+        assert!(cli.command.is_none());
+    }
+
+    #[test]
+    fn all_flags_parse_like_before() {
+        let cli = parse(&[
+            "llmtop",
+            "--dcgm",
+            "http://h1:9400/metrics",
+            "--vllm",
+            "http://h1:8104/metrics,http://h2:8107/metrics",
+            "--triton",
+            "http://h1:8105/metrics",
+            "--nginx",
+            "/var/log/nginx/access.log",
+            "--interval",
+            "200",
+            "--once",
+            "--watch",
+        ]);
+        assert_eq!(cli.dcgm, "http://h1:9400/metrics");
+        assert_eq!(cli.vllm, "http://h1:8104/metrics,http://h2:8107/metrics");
+        assert_eq!(cli.triton, "http://h1:8105/metrics");
+        assert_eq!(cli.nginx.as_deref(), Some("/var/log/nginx/access.log"));
+        assert_eq!(cli.interval, 200);
+        assert!(cli.once);
+        assert!(cli.watch);
+    }
+
+    #[test]
+    fn short_and_long_help_flag_parse() {
+        for flag in ["-h", "--help"] {
+            let err = Cli::try_parse_from(["llmtop", flag]).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+        }
+    }
+
+    #[test]
+    fn completion_subcommand_parses_each_shell() {
+        let cases = [
+            ("bash", clap_complete::Shell::Bash),
+            ("zsh", clap_complete::Shell::Zsh),
+            ("fish", clap_complete::Shell::Fish),
+        ];
+        for (name, shell) in cases {
+            let cli = parse(&["llmtop", "completion", name]);
+            assert_eq!(
+                cli.command,
+                Some(Command::Completion { shell }),
+                "completion {name} should parse"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_argument_is_rejected() {
+        assert!(Cli::try_parse_from(["llmtop", "--nope"]).is_err());
+    }
+
+    #[test]
+    fn invalid_interval_is_rejected() {
+        assert!(Cli::try_parse_from(["llmtop", "--interval", "abc"]).is_err());
     }
 }
