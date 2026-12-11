@@ -19,6 +19,10 @@ const DEFAULT_VLLM: &[&str] = &[
     "http://127.0.0.1:8104/metrics",
     "http://127.0.0.1:8107/metrics",
 ];
+const DEFAULT_TRITON: &[&str] = &[
+    "http://127.0.0.1:8105/metrics",
+    "http://127.0.0.1:8106/metrics",
+];
 
 /// The model llm-switch last served, from `~/.config/llm-switch/last`.
 fn served_model() -> Option<String> {
@@ -29,6 +33,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().collect();
     let mut dcgm = DEFAULT_DCGM.to_string();
     let mut vllm: Vec<String> = DEFAULT_VLLM.iter().map(|s| s.to_string()).collect();
+    let mut triton: Vec<String> = DEFAULT_TRITON.iter().map(|s| s.to_string()).collect();
     let mut interval_ms: u64 = 500;
     let mut once = false;
 
@@ -45,6 +50,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                     vllm = a.split(',').map(|s| s.to_string()).collect();
                 }
             }
+            "--triton" => {
+                i += 1;
+                if let Some(a) = args.get(i) {
+                    triton = a.split(',').map(|s| s.to_string()).collect();
+                }
+            }
             "--interval" => {
                 i += 1;
                 if let Some(a) = args.get(i).and_then(|s| s.parse().ok()) {
@@ -53,7 +64,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             "--once" => once = true,
             "-h" | "--help" => {
-                println!("usage: llmtop [--dcgm URL] [--vllm URL1,URL2] [--interval MS] [--once]");
+                println!("usage: llmtop [--dcgm URL] [--vllm URL1,URL2] [--triton URL1,URL2] [--interval MS] [--once]");
                 return Ok(());
             }
             other => return Err(format!("unknown argument: {other}").into()),
@@ -66,9 +77,26 @@ fn main() -> Result<(), Box<dyn Error>> {
         let client = reqwest::blocking::Client::new();
         let mut tok_state = metrics::RateState::new();
         let mut hist_state = metrics::HistWindow::new();
-        let a = metrics::poll_once(&client, &dcgm, &vllm, &mut tok_state, &mut hist_state);
+        let mut triton_state = metrics::TritonState::new();
+        let a = metrics::poll_once(
+            &client,
+            &dcgm,
+            &vllm,
+            &triton,
+            &mut tok_state,
+            &mut hist_state,
+            &mut triton_state,
+        );
         std::thread::sleep(Duration::from_millis(600));
-        let mut b = metrics::poll_once(&client, &dcgm, &vllm, &mut tok_state, &mut hist_state);
+        let mut b = metrics::poll_once(
+            &client,
+            &dcgm,
+            &vllm,
+            &triton,
+            &mut tok_state,
+            &mut hist_state,
+            &mut triton_state,
+        );
         b.served_model = served_model();
         metrics::attach_served_models_from_config(&mut b);
         println!("{b:#?}");
@@ -82,10 +110,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         let client = reqwest::blocking::Client::new();
         let mut tok_state: metrics::RateState = metrics::RateState::new();
         let mut hist_state = metrics::HistWindow::new();
+        let mut triton_state = metrics::TritonState::new();
         loop {
             let started = Instant::now();
-            let mut snap =
-                metrics::poll_once(&client, &dcgm, &vllm, &mut tok_state, &mut hist_state);
+            let mut snap = metrics::poll_once(
+                &client,
+                &dcgm,
+                &vllm,
+                &triton,
+                &mut tok_state,
+                &mut hist_state,
+                &mut triton_state,
+            );
             snap.served_model = served_model();
             metrics::attach_served_models_from_config(&mut snap);
             if tx.send(snap).is_err() {

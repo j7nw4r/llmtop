@@ -872,6 +872,52 @@ mod issue7_ui_tests {
 }
 
 #[cfg(test)]
+mod issue9_ui_tests {
+    use super::*;
+    use crate::metrics::ModelStats;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn draw_renders_triton_rows_alongside_vllm_rows() {
+        let snap = Snapshot {
+            models: vec![
+                ModelStats {
+                    model: "qwen-llm".to_string(),
+                    endpoint: "http://127.0.0.1:8104/metrics".to_string(),
+                    gen_tps: Some(10.0),
+                    ..Default::default()
+                },
+                ModelStats {
+                    model: "embed-v1".to_string(),
+                    endpoint: "http://127.0.0.1:8105/metrics".to_string(),
+                    running: 2.0,
+                    gen_tps: Some(25.0),
+                    lat_p50: Some(0.12),
+                    lat_p99: Some(0.34),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let mut terminal = Terminal::new(TestBackend::new(220, 24)).unwrap();
+        let mut state = UiState::default();
+        terminal.draw(|f| draw(f, &snap, &mut state)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("qwen-llm"), "vLLM row missing: {text}");
+        assert!(text.contains("embed-v1"), "Triton row missing: {text}");
+        assert!(text.contains("8105"), "Triton endpoint missing: {text}");
+        assert!(text.contains("25.0"), "inference rate missing: {text}");
+        assert!(text.contains("0.1/0.3"), "latency pair missing: {text}");
+    }
+}
+
+#[cfg(test)]
 mod issue8_ui_tests {
     use super::*;
     use crate::metrics::ModelStats;

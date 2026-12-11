@@ -6,10 +6,11 @@
 
 - **GPUs**: utilization, memory-copy utilization, VRAM used/total, temp, power — scraped from the DCGM exporter (`:9400`).
 - **Models**: running/waiting requests, KV-cache usage, prompt and generation tokens/sec (diffed from `vllm:prompt_tokens` and `vllm:generation_tokens` counters), rolling-window p50/p99 for request queue time and end-to-end latency (from the `vllm:request_queue_time_seconds` and `vllm:e2e_request_latency_seconds` histograms), prefix-cache hit rate (from `vllm:prefix_cache_*`, falling back to `vllm:prompt_tokens_cached` / `vllm:prompt_tokens`), with rolling sparkline history for tok/s, KV-cache usage %, and queue time — scraped from each vLLM's Prometheus endpoint.
+- **Embeddings**: Triton Inference Server rows render in the same Models table: the pending request count in RUN, the inference rate in GEN (diffed from the `nv_inference_exec_count` counter), and the mean queue time and mean request time in QUEUE and E2E (from the cumulative `nv_inference_queue_duration_us` and `nv_inference_request_duration_us` counters, divided by the `nv_inference_request_success` delta). Triton exports cumulative counters, not histograms, so both percentile slots show the mean — scraped from each Triton's metrics endpoint.
 - **Model swaps**: `llm-switch` serves one model at a time. llmtop watches `~/.config/llm-switch/last`, labels the Models panel with the served model, and flashes the title when it changes.
 - **GPU mapping**: each GPU row is labeled with the model it serves (e.g. `GPU1 -> qwen4-35b-a3b`), joined from the per-profile placement in `~/.config/llm-switch/<model>-gpu` (`0`, `1`, `both`, or `tp2`) and the running vLLM engine rows.
 
-No instrumentation required: everything comes from metrics endpoints that vLLM and DCGM already expose.
+No instrumentation required: everything comes from metrics endpoints that vLLM, Triton, and DCGM already expose.
 
 ## Usage
 
@@ -17,11 +18,13 @@ No instrumentation required: everything comes from metrics endpoints that vLLM a
 llmtop                                  # defaults below
 llmtop --vllm http://127.0.0.1:8104/metrics
 llmtop --vllm http://h1:8104/metrics,http://h2:8107/metrics --dcgm http://h1:9400/metrics
+llmtop --triton http://127.0.0.1:8105/metrics   # embeddings server
 llmtop --interval 200                   # faster refresh (ms)
 llmtop --once                           # debug: print one snapshot as JSON-ish and exit
 ```
 
-Defaults match this workstation: DCGM on `:9400`, vLLM on `:8104` and `:8107`.
+Defaults match this workstation: DCGM on `:9400`, vLLM on `:8104` and `:8107`,
+Triton on `:8105` and `:8106`.
 Endpoints that are down (e.g. the model `llm-switch` isn't running) show as dim
 `down:` in the status bar rather than an error.
 
@@ -31,7 +34,7 @@ Keys: `q` / `Esc` quit.
 
 | File | Purpose |
 |---|---|
-| `src/metrics.rs` | Prometheus text parser + DCGM/vLLM fetchers, tok/s counter diffing |
+| `src/metrics.rs` | Prometheus text parser + DCGM/vLLM/Triton fetchers, tok/s counter diffing |
 | `src/ui.rs` | ratatui rendering (bars, sparklines, colors) |
 | `src/main.rs` | CLI, poller thread, event loop |
 
