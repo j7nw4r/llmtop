@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -47,6 +48,30 @@ pub struct Snapshot {
     pub gpus: Vec<GpuStats>,
     pub models: Vec<ModelStats>,
     pub errors: Vec<String>,
+    /// The model llm-switch last served, read from
+    /// `~/.config/llm-switch/last`; None when the file is missing or empty.
+    pub served_model: Option<String>,
+}
+
+/// Path of llm-switch's "last served model" state file, or None when the
+/// HOME environment variable is unset.
+pub fn last_model_path() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|home| last_model_path_under(Path::new(&home)))
+}
+
+/// Join the llm-switch state file name onto a home directory.
+fn last_model_path_under(home: &Path) -> PathBuf {
+    home.join(".config").join("llm-switch").join("last")
+}
+
+/// Read llm-switch's last-served-model state file. Returns the trimmed
+/// profile name (e.g. `qwen`), or None when the file is missing, unreadable,
+/// or empty.
+pub fn read_last_model(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// Minimal Prometheus text-format parser: returns (name, labels, value).
@@ -780,5 +805,62 @@ vllm:generation_tokens_total{model_name=\"m1\",queued_token=\"true\"} 5
         let t2 = t0 + Duration::from_secs(2);
         let rates = counter_rates(&mut state, "k", Some(150.0), None, t2);
         assert!((rates.0.unwrap() - 100.0).abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod issue6_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    /// Write `content` to a fresh temp file and return its path.
+    fn temp_file(content: &str) -> PathBuf {
+        let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("llmtop-issue6-{}-{n}.txt", std::process::id()));
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+
+    #[test]
+    fn read_last_model_returns_trimmed_profile_name() {
+        assert_eq!(
+            read_last_model(&temp_file("qwen\n")).as_deref(),
+            Some("qwen")
+        );
+        assert_eq!(
+            read_last_model(&temp_file("inkling")).as_deref(),
+            Some("inkling")
+        );
+        assert_eq!(
+            read_last_model(&temp_file("  heretic  \n")).as_deref(),
+            Some("heretic")
+        );
+    }
+
+    #[test]
+    fn read_last_model_reads_off_state() {
+        assert_eq!(read_last_model(&temp_file("off\n")).as_deref(), Some("off"));
+    }
+
+    #[test]
+    fn read_last_model_none_when_file_missing() {
+        let missing = std::env::temp_dir().join("llmtop-issue6-definitely-absent.txt");
+        assert!(read_last_model(&missing).is_none());
+    }
+
+    #[test]
+    fn read_last_model_none_when_empty_or_whitespace() {
+        assert!(read_last_model(&temp_file("")).is_none());
+        assert!(read_last_model(&temp_file("   \n  ")).is_none());
+    }
+
+    #[test]
+    fn last_model_path_points_at_llm_switch_last() {
+        let p = last_model_path_under(Path::new("/home/tester"));
+        assert_eq!(p, PathBuf::from("/home/tester/.config/llm-switch/last"));
     }
 }
