@@ -9,7 +9,12 @@ use std::{
 #[derive(Debug, Clone, Default)]
 pub struct GpuStats {
     pub index: usize,
+    /// GPU hardware name from the DCGM `modelName` label (e.g. "RTX PRO ...").
     pub model_name: String,
+    /// The LLM model this GPU serves, joined from the llm-switch GPU
+    /// placement config and the vLLM engine rows; None when no running model
+    /// claims this GPU.
+    pub model: Option<String>,
     pub util_pct: f64,
     pub mem_copy_pct: f64,
     pub fb_used_mib: f64,
@@ -62,6 +67,86 @@ pub fn last_model_path() -> Option<PathBuf> {
 /// Join the llm-switch state file name onto a home directory.
 fn last_model_path_under(home: &Path) -> PathBuf {
     home.join(".config").join("llm-switch").join("last")
+}
+
+/// Directory that holds llm-switch's per-profile GPU placement files
+/// (`<profile>-gpu`), or None when the HOME environment variable is unset.
+pub fn gpu_placement_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|home| Path::new(&home).join(".config").join("llm-switch"))
+}
+
+/// Parse an llm-switch GPU placement spec: a single GPU index ("0", "1"),
+/// "both" (one replica per GPU on 0 and 1), or "tp2" (one tensor-parallel
+/// replica across GPUs 0 and 1). Returns None for anything else.
+pub fn parse_gpu_placement(spec: &str) -> Option<Vec<usize>> {
+    match spec.trim() {
+        "both" | "tp2" => Some(vec![0, 1]),
+        s => s.parse::<usize>().ok().map(|i| vec![i]),
+    }
+}
+
+/// Read every `<profile>-gpu` placement file in `dir`. Keys are the profile
+/// names (file stem without the `-gpu` suffix); files that are missing,
+/// unreadable, or hold an unknown spec are skipped. An empty map when `dir`
+/// is absent.
+pub fn read_gpu_placements(dir: &Path) -> HashMap<String, Vec<usize>> {
+    let mut out = HashMap::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Some(profile) = name.strip_suffix("-gpu") else {
+            continue;
+        };
+        if let Ok(spec) = std::fs::read_to_string(entry.path()) {
+            if let Some(gpus) = parse_gpu_placement(&spec) {
+                out.insert(profile.to_string(), gpus);
+            }
+        }
+    }
+    out
+}
+
+/// Annotate each GPU with the LLM model it serves. A model claims a profile
+/// when the profile name appears in the model name (case-insensitive); the
+/// longest matching profile name wins. Every GPU in the winning placement is
+/// annotated. GPUs outside the DCGM rows are ignored, and the first model
+/// claiming a GPU wins.
+pub fn attach_served_models(
+    gpus: &mut [GpuStats],
+    models: &[ModelStats],
+    placements: &HashMap<String, Vec<usize>>,
+) {
+    for m in models {
+        let lower = m.model.to_lowercase();
+        let Some(profile) = placements
+            .keys()
+            .filter(|p| !p.is_empty() && lower.contains(&p.to_lowercase()))
+            .max_by_key(|p| p.len())
+        else {
+            continue;
+        };
+        for &idx in &placements[profile] {
+            if let Some(gpu) = gpus.get_mut(idx) {
+                if gpu.model.is_none() {
+                    gpu.model = Some(m.model.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Read llm-switch's GPU placement config and annotate the snapshot's GPUs
+/// with the models they serve. No-op when the config directory is absent.
+pub fn attach_served_models_from_config(snap: &mut Snapshot) {
+    let Some(dir) = gpu_placement_dir() else {
+        return;
+    };
+    let placements = read_gpu_placements(&dir);
+    attach_served_models(&mut snap.gpus, &snap.models, &placements);
 }
 
 /// Read llm-switch's last-served-model state file. Returns the trimmed
@@ -862,5 +947,130 @@ mod issue6_tests {
     fn last_model_path_points_at_llm_switch_last() {
         let p = last_model_path_under(Path::new("/home/tester"));
         assert_eq!(p, PathBuf::from("/home/tester/.config/llm-switch/last"));
+    }
+}
+
+#[cfg(test)]
+mod issue7_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    /// Create a fresh temp directory and return its path.
+    fn temp_dir() -> PathBuf {
+        let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("llmtop-issue7-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn parse_gpu_placement_reads_single_index() {
+        assert_eq!(parse_gpu_placement("0"), Some(vec![0]));
+        assert_eq!(parse_gpu_placement("1"), Some(vec![1]));
+        assert_eq!(parse_gpu_placement(" 1\n"), Some(vec![1]));
+    }
+
+    #[test]
+    fn parse_gpu_placement_reads_both_and_tp2() {
+        assert_eq!(parse_gpu_placement("both"), Some(vec![0, 1]));
+        assert_eq!(parse_gpu_placement("tp2"), Some(vec![0, 1]));
+    }
+
+    #[test]
+    fn parse_gpu_placement_rejects_garbage() {
+        assert_eq!(parse_gpu_placement(""), None);
+        assert_eq!(parse_gpu_placement("off"), None);
+        assert_eq!(parse_gpu_placement("-1"), None);
+    }
+
+    #[test]
+    fn read_gpu_placements_reads_profile_files() {
+        let dir = temp_dir();
+        std::fs::write(dir.join("qwen-gpu"), "1\n").unwrap();
+        std::fs::write(dir.join("inkling-gpu"), "both").unwrap();
+        std::fs::write(dir.join("bad-gpu"), "???").unwrap();
+        std::fs::write(dir.join("last"), "qwen").unwrap();
+        let placements = read_gpu_placements(&dir);
+        assert_eq!(placements.get("qwen"), Some(&vec![1]));
+        assert_eq!(placements.get("inkling"), Some(&vec![0, 1]));
+        assert!(!placements.contains_key("bad"));
+        assert!(!placements.contains_key("last"));
+    }
+
+    #[test]
+    fn read_gpu_placements_empty_when_dir_missing() {
+        let dir = std::env::temp_dir().join("llmtop-issue7-definitely-absent");
+        assert!(read_gpu_placements(&dir).is_empty());
+    }
+
+    fn gpu(index: usize) -> GpuStats {
+        GpuStats {
+            index,
+            ..Default::default()
+        }
+    }
+
+    fn model(name: &str) -> ModelStats {
+        ModelStats {
+            model: name.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn attach_annotates_only_the_placed_gpu() {
+        let mut gpus = vec![gpu(0), gpu(1)];
+        let models = vec![model("qwen4-35b-a3b")];
+        let placements = HashMap::from([("qwen".to_string(), vec![1])]);
+        attach_served_models(&mut gpus, &models, &placements);
+        assert_eq!(gpus[0].model, None);
+        assert_eq!(gpus[1].model.as_deref(), Some("qwen4-35b-a3b"));
+    }
+
+    #[test]
+    fn attach_matches_case_insensitively_with_longest_profile_winning() {
+        let mut gpus = vec![gpu(0), gpu(1)];
+        let models = vec![model("QWEN-heretic-9b")];
+        let placements = HashMap::from([
+            ("qwen".to_string(), vec![0]),
+            ("qwen-heretic".to_string(), vec![1]),
+        ]);
+        attach_served_models(&mut gpus, &models, &placements);
+        assert_eq!(gpus[0].model, None);
+        assert_eq!(gpus[1].model.as_deref(), Some("QWEN-heretic-9b"));
+    }
+
+    #[test]
+    fn attach_ignores_unmatched_models_and_out_of_range_gpus() {
+        let mut gpus = vec![gpu(0)];
+        let models = vec![model("llama3-8b")];
+        let placements = HashMap::from([
+            ("llama".to_string(), vec![7]),
+            ("qwen".to_string(), vec![0]),
+        ]);
+        attach_served_models(&mut gpus, &models, &placements);
+        assert_eq!(gpus[0].model, None);
+    }
+
+    #[test]
+    fn attach_first_model_wins_when_two_claim_one_gpu() {
+        let mut gpus = vec![gpu(0)];
+        let models = vec![model("qwen-a"), model("qwen-b")];
+        let placements = HashMap::from([("qwen".to_string(), vec![0])]);
+        attach_served_models(&mut gpus, &models, &placements);
+        assert_eq!(gpus[0].model.as_deref(), Some("qwen-a"));
+    }
+
+    #[test]
+    fn attach_handles_both_placement_across_two_gpus() {
+        let mut gpus = vec![gpu(0), gpu(1)];
+        let models = vec![model("inkling-2-mini")];
+        let placements = HashMap::from([("inkling".to_string(), vec![0, 1])]);
+        attach_served_models(&mut gpus, &models, &placements);
+        assert_eq!(gpus[0].model.as_deref(), Some("inkling-2-mini"));
+        assert_eq!(gpus[1].model.as_deref(), Some("inkling-2-mini"));
     }
 }
