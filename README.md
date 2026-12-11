@@ -35,6 +35,29 @@ Endpoints that are down (e.g. the model `llm-switch` isn't running) show as dim
 
 Keys: `q` / `Esc` quit, `d` per-model detail, `c` per-client view.
 
+## Config file
+
+`llmtop` reads `~/.config/llmtop/config.toml` at startup if it exists (`XDG_CONFIG_HOME` is respected). Precedence: CLI flags override the config file, the config file overrides the built-in defaults. Unknown keys print a warning and are ignored; a malformed file prints an error naming the file and exits.
+
+Example `~/.config/llmtop/config.toml`:
+
+```toml
+# DCGM exporter metrics URL
+dcgm = "http://127.0.0.1:9400/metrics"
+
+# vLLM metrics endpoints (list)
+vllm = ["http://127.0.0.1:8104/metrics", "http://127.0.0.1:8107/metrics"]
+
+# Triton metrics endpoints (list)
+triton = ["http://127.0.0.1:8105/metrics", "http://127.0.0.1:8106/metrics"]
+
+# nginx access log for per-client attribution (optional)
+# nginx = "/var/log/nginx/access.log"
+
+# Poll interval in milliseconds (default: 500)
+# interval_ms = 500
+```
+
 ## Shell completion
 
 `llmtop completion <shell>` prints a tab-completion script for `bash`, `zsh`,
@@ -64,4 +87,5 @@ directory is on `fpath` in `~/.zshrc` before `compinit`).
 | `src/metrics.rs` | Prometheus text parser + DCGM/vLLM/Triton fetchers (concurrent), tok/s counter diffing |
 | `src/nginx.rs` | nginx access-log parser, per-client aggregation and token estimates |
 | `src/ui.rs` | ratatui rendering (bars, sparklines, colors) |
+| `src/config.rs` | TOML config file loader and precedence resolution (CLI > file > defaults) |
 | `src/main.rs` | CLI, poller thread, event loop |
