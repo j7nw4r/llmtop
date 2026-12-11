@@ -135,8 +135,18 @@ fn draw_models(f: &mut Frame, area: Rect, snap: &Snapshot, state: &mut UiState) 
     let mut lines = Vec::new();
     lines.push(Line::from(vec![Span::styled(
         format!(
-            "{:<28} {:<8} {:>5} {:>5} {:>7} {:>9} {:>11} {:>11} {:>6}  {}",
-            "MODEL", "ENDPOINT", "RUN", "WAIT", "KV%", "TOK/S", "QUEUE", "E2E", "CACHE", "HISTORY"
+            "{:<28} {:<8} {:>5} {:>5} {:>7} {:>7} {:>7} {:>11} {:>11} {:>6}  {}",
+            "MODEL",
+            "ENDPOINT",
+            "RUN",
+            "WAIT",
+            "KV%",
+            "PROMPT",
+            "GEN",
+            "QUEUE",
+            "E2E",
+            "CACHE",
+            "HISTORY"
         ),
         Style::new().bold().dim(),
     )]));
@@ -144,7 +154,14 @@ fn draw_models(f: &mut Frame, area: Rect, snap: &Snapshot, state: &mut UiState) 
     for m in &snap.models {
         let key = format!("{}|{}", m.endpoint, m.model);
         let hist = state.tps_history.entry(key).or_default();
-        if let Some(tps) = m.tokens_per_sec {
+        // Sparkline tracks the blended rate: prompt + generation tok/s.
+        let total_tps = match (m.prompt_tps, m.gen_tps) {
+            (Some(a), Some(b)) => Some(a + b),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(tps) = total_tps {
             hist.push_back(tps);
             while hist.len() > state.history_len {
                 hist.pop_front();
@@ -188,12 +205,27 @@ fn draw_models(f: &mut Frame, area: Rect, snap: &Snapshot, state: &mut UiState) 
             Span::styled(format!("{:>6.0}% ", kv_pct), heat(kv_pct)),
             Span::styled(
                 format!(
-                    "{:>9}  ",
-                    m.tokens_per_sec
+                    "{:>7} ",
+                    m.prompt_tps
                         .map(|v| format!("{v:.1}"))
                         .unwrap_or("-".into())
                 ),
-                Style::new().fg(Color::Magenta),
+                Style::new().fg(if m.prompt_tps.is_some() {
+                    Color::Cyan
+                } else {
+                    Color::DarkGray
+                }),
+            ),
+            Span::styled(
+                format!(
+                    "{:>7}  ",
+                    m.gen_tps.map(|v| format!("{v:.1}")).unwrap_or("-".into())
+                ),
+                Style::new().fg(if m.gen_tps.is_some() {
+                    Color::Magenta
+                } else {
+                    Color::DarkGray
+                }),
             ),
             Span::styled(
                 format!("{:>11}  ", pair(m.queue_p50, m.queue_p99)),
@@ -350,5 +382,60 @@ mod tests {
             .zip(text.chars().skip(1))
             .any(|(a, b)| a == '/' && (b.is_ascii_digit() || b == '.'));
         assert!(!has_pair, "unexpected p50/p99 pair: {text}");
+    }
+}
+
+#[cfg(test)]
+mod issue4_ui_tests {
+    use super::*;
+    use crate::metrics::ModelStats;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn buffer_text(snap: &Snapshot) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(220, 24)).unwrap();
+        let mut state = UiState::default();
+        terminal.draw(|f| draw(f, snap, &mut state)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn draw_renders_prompt_and_generation_rate_columns() {
+        let snap = Snapshot {
+            models: vec![ModelStats {
+                model: "m1".to_string(),
+                endpoint: "http://127.0.0.1:8104/metrics".to_string(),
+                prompt_tps: Some(12.3),
+                gen_tps: Some(45.6),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let text = buffer_text(&snap);
+        assert!(text.contains("PROMPT"), "header missing: {text}");
+        assert!(text.contains("GEN"), "header missing: {text}");
+        assert!(text.contains("12.3"));
+        assert!(text.contains("45.6"));
+    }
+
+    #[test]
+    fn draw_shows_dash_when_rates_absent() {
+        let snap = Snapshot {
+            models: vec![ModelStats {
+                model: "m1".to_string(),
+                endpoint: "http://127.0.0.1:8104/metrics".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let text = buffer_text(&snap);
+        assert!(text.contains("PROMPT"), "header missing: {text}");
+        // Rates absent: the TOK/S-style numeric column must not appear.
+        assert!(!text.contains("12.3") && !text.contains("45.6"));
     }
 }

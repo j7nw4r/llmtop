@@ -25,7 +25,12 @@ pub struct ModelStats {
     pub running: f64,
     pub waiting: f64,
     pub kv_cache_perc: f64, // 0.0..=1.0
-    pub tokens_per_sec: Option<f64>,
+    /// Prompt (prefill) token rate, tokens/s; None until two counter
+    /// samples differ or the counter is absent.
+    pub prompt_tps: Option<f64>,
+    /// Generation (decode) token rate, tokens/s; None until two counter
+    /// samples differ or the counter is absent.
+    pub gen_tps: Option<f64>,
     /// Prefix-cache hit rate 0.0..=1.0; None when the metrics are absent.
     pub prefix_hit_rate: Option<f64>,
     /// Rolling-window p50/p99 request queue time in seconds; None until two
@@ -153,7 +158,7 @@ pub fn fetch_vllm(
     url: &str,
     client: &reqwest::blocking::Client,
     hist_state: &mut HistWindow,
-) -> Result<(Vec<ModelStats>, HashMap<String, f64>), String> {
+) -> Result<(Vec<ModelStats>, TokenTotals), String> {
     let text: String = client
         .get(url)
         .timeout(Duration::from_secs(3))
@@ -203,13 +208,74 @@ pub fn fetch_vllm(
         );
     }
 
-    let gen_totals: HashMap<String, f64> = rows
-        .iter()
-        .filter(|(n, _, _)| n == "vllm:generation_tokens_total")
-        .filter_map(|(_, l, v)| Some((l.get("model_name")?.clone(), *v)))
-        .collect();
+    let gen_totals = counter_totals(&rows, "vllm:generation_tokens");
+    let prompt_totals = counter_totals(&rows, "vllm:prompt_tokens");
 
-    Ok((models, gen_totals))
+    Ok((
+        models,
+        TokenTotals {
+            generation: gen_totals,
+            prompt: prompt_totals,
+        },
+    ))
+}
+
+/// Cumulative prompt and generation token counters, keyed by `model_name`.
+#[derive(Debug, Default)]
+pub struct TokenTotals {
+    pub prompt: HashMap<String, f64>,
+    pub generation: HashMap<String, f64>,
+}
+
+/// Rolling per-model counter state: "endpoint|model" maps to
+/// (previous generation total, previous prompt total, sample time).
+pub type RateState = HashMap<String, (Option<f64>, Option<f64>, Instant)>;
+
+/// Cumulative token counters for one model, keyed by `model_name` and summed
+/// across rows (duplicate label sets are possible). Prefers the Prometheus
+/// `_total` counter name and falls back to the bare name when no `_total`
+/// rows exist.
+fn counter_totals(
+    rows: &[(String, HashMap<String, String>, f64)],
+    base: &str,
+) -> HashMap<String, f64> {
+    let total_name = format!("{base}_total");
+    let has_total = rows.iter().any(|(n, _, _)| n == &total_name);
+    let wanted = if has_total { &total_name } else { base };
+    rows.iter()
+        .filter(|(n, l, _)| n == wanted && l.get("model_name").is_some())
+        .fold(HashMap::new(), |mut acc, (_, l, v)| {
+            *acc.entry(l["model_name"].clone()).or_insert(0.0) += *v;
+            acc
+        })
+}
+
+/// Diff counter totals into per-second rates. Returns (gen_tps, prompt_tps)
+/// for the interval since the previous sample; None until two samples exist
+/// or when a counter is missing. Clamps counter resets to zero.
+fn counter_rates(
+    state: &mut RateState,
+    key: &str,
+    gen: Option<f64>,
+    prompt: Option<f64>,
+    now: Instant,
+) -> (Option<f64>, Option<f64>) {
+    let rates = match state.get(key) {
+        Some((prev_gen, prev_prompt, t)) => {
+            let dt = now.duration_since(*t).as_secs_f64();
+            if dt > 0.0 {
+                (
+                    gen.zip(*prev_gen).map(|(v, p)| (v - p).max(0.0) / dt),
+                    prompt.zip(*prev_prompt).map(|(v, p)| (v - p).max(0.0) / dt),
+                )
+            } else {
+                (None, None)
+            }
+        }
+        None => (None, None),
+    };
+    state.insert(key.to_string(), (gen, prompt, now));
+    rates
 }
 
 /// Prefix-cache hit rate from cumulative counters: hits / queries.
@@ -359,12 +425,12 @@ fn rolling_percentiles(
     (hist_percentile(&delta, 0.50), hist_percentile(&delta, 0.99))
 }
 
-/// Polls all endpoints and diffs generation-token counters into tok/s.
+/// Polls all endpoints and diffs token counters into per-side tok/s.
 pub fn poll_once(
     client: &reqwest::blocking::Client,
     dcgm_url: &str,
     vllm_urls: &[String],
-    tok_state: &mut HashMap<String, (f64, Instant)>,
+    tok_state: &mut RateState,
     hist_state: &mut HistWindow,
 ) -> Snapshot {
     let mut snap = Snapshot::default();
@@ -376,25 +442,19 @@ pub fn poll_once(
 
     for url in vllm_urls {
         match fetch_vllm(url, client, hist_state) {
-            Ok((mut models, gen_totals)) => {
+            Ok((mut models, totals)) => {
                 let now = Instant::now();
                 for m in &mut models {
                     let key = format!("{}|{}", url, m.model);
-                    if let Some(total) = gen_totals.get(&m.model) {
-                        let tps = match tok_state.get(&key) {
-                            Some((prev, t)) => {
-                                let dt = now.duration_since(*t).as_secs_f64();
-                                if dt > 0.0 {
-                                    Some((*total - prev).max(0.0) / dt)
-                                } else {
-                                    None
-                                }
-                            }
-                            None => None,
-                        };
-                        tok_state.insert(key.clone(), (*total, now));
-                        m.tokens_per_sec = tps;
-                    }
+                    let (gen_tps, prompt_tps) = counter_rates(
+                        tok_state,
+                        &key,
+                        totals.generation.get(&m.model).copied(),
+                        totals.prompt.get(&m.model).copied(),
+                        now,
+                    );
+                    m.gen_tps = gen_tps;
+                    m.prompt_tps = prompt_tps;
                 }
                 snap.models.append(&mut models);
             }
@@ -639,5 +699,86 @@ vllm:prefix_cache_hits 20
             );
         }
         assert_eq!(state["k"].len(), PCT_WINDOW);
+    }
+}
+
+#[cfg(test)]
+mod issue4_tests {
+    use super::*;
+
+    fn rows(text: &str) -> Vec<(String, HashMap<String, String>, f64)> {
+        parse_prom(text)
+    }
+
+    #[test]
+    fn counter_totals_prefer_total_suffix() {
+        let r = rows(
+            "\
+vllm:prompt_tokens_total{model_name=\"m1\"} 300
+vllm:prompt_tokens{model_name=\"m1\"} 999
+vllm:generation_tokens_total{model_name=\"m1\"} 120
+",
+        );
+        let prompt = counter_totals(&r, "vllm:prompt_tokens");
+        let gen = counter_totals(&r, "vllm:generation_tokens");
+        assert_eq!(prompt["m1"], 300.0);
+        assert_eq!(gen["m1"], 120.0);
+    }
+
+    #[test]
+    fn counter_totals_fall_back_to_bare_name() {
+        let r = rows("vllm:prompt_tokens{model_name=\"m1\"} 70\n");
+        let prompt = counter_totals(&r, "vllm:prompt_tokens");
+        assert_eq!(prompt["m1"], 70.0);
+        assert!(counter_totals(&r, "vllm:generation_tokens").is_empty());
+    }
+
+    #[test]
+    fn counter_totals_sum_duplicate_rows_per_model() {
+        let r = rows(
+            "\
+vllm:generation_tokens_total{model_name=\"m1\"} 10
+vllm:generation_tokens_total{model_name=\"m1\",queued_token=\"true\"} 5
+",
+        );
+        let gen = counter_totals(&r, "vllm:generation_tokens");
+        assert_eq!(gen["m1"], 15.0);
+    }
+
+    #[test]
+    fn counter_rates_diff_counters_into_per_second_rates() {
+        let mut state = RateState::new();
+        let t0 = Instant::now();
+        let first = counter_rates(&mut state, "k", Some(100.0), Some(50.0), t0);
+        assert!(first.0.is_none() && first.1.is_none());
+        let t1 = t0 + Duration::from_millis(500);
+        let second = counter_rates(&mut state, "k", Some(300.0), Some(150.0), t1);
+        assert!((second.0.unwrap() - 400.0).abs() < 1e-9);
+        assert!((second.1.unwrap() - 200.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn counter_rates_clamp_counter_resets_to_zero() {
+        let mut state = RateState::new();
+        let t0 = Instant::now();
+        counter_rates(&mut state, "k", Some(100.0), Some(50.0), t0);
+        let t1 = t0 + Duration::from_secs(1);
+        let rates = counter_rates(&mut state, "k", Some(10.0), Some(5.0), t1);
+        assert_eq!(rates.0.unwrap(), 0.0);
+        assert_eq!(rates.1.unwrap(), 0.0);
+    }
+
+    #[test]
+    fn counter_rates_none_when_counter_missing() {
+        let mut state = RateState::new();
+        let t0 = Instant::now();
+        counter_rates(&mut state, "k", None, None, t0);
+        let t1 = t0 + Duration::from_secs(1);
+        // Generation counter appears late: no rate until a second sample.
+        let rates = counter_rates(&mut state, "k", Some(50.0), None, t1);
+        assert!(rates.0.is_none());
+        let t2 = t0 + Duration::from_secs(2);
+        let rates = counter_rates(&mut state, "k", Some(150.0), None, t2);
+        assert!((rates.0.unwrap() - 100.0).abs() < 1e-9);
     }
 }
