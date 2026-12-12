@@ -92,6 +92,13 @@ fn notify(message: &str) {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    // Die silently on SIGPIPE so that piping output into a truncating pipe
+    // (for example: llmtop --print-metrics | head) exits quietly instead of
+    // panicking inside println!.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+
     let cli = Cli::parse();
 
     if let Some(Command::Completion { shell }) = cli.command {
